@@ -8,6 +8,11 @@
 > `astrbot_plugin_points/` 与本目录的 `echo_store.py` / `points_client.py` / `migration.py`
 > 及 `tests/`。与方案的差异仅在文件细分（积分插件的旧数据迁移放在
 > `points_store.py`）和测试辅助文件（`tests/support.py`、`tests/fake_points.py`）。
+>
+> **2026-12-08 市场重命名**：回声洞的市场名/仓库名改为
+> `astrbot_plugin_echo_chamber`（v2.1.0），用于避开旧市场 ID 的软删除占用；
+> 数据目录仍保留 `astrbot_plugin_echo_cave`，旧配置首次启动自动迁移。
+> 下文涉及 `astrbot_plugin_echo_cave` 的插件身份描述属于 v2.0.x 历史设计。
 
 ## 0. 已确认的决策
 
@@ -616,8 +621,10 @@ api = meta.star_cls.points_api if meta and meta.star_cls else None
 
 ### 8.3 插件 ID
 
-- 回声洞插件保持 `zcz712/astrbot_plugin_echo_cave`，不换名。
-- 积分插件新 ID `zcz712/astrbot_plugin_points`。
+- 回声洞 v2.0.x 的市场 ID 为 `zcz712/astrbot_plugin_echo_cave`。
+- **v2.1.0 起市场名/仓库名改为 `zcz712/astrbot_plugin_echo_chamber`**，用于避开旧 ID 的
+  软删除占用；数据目录仍为 `astrbot_plugin_echo_cave`，旧配置首次启动自动迁移。
+- 积分插件 ID `zcz712/astrbot_plugin_points`。
 
 ## 9. 仓库与发布
 
@@ -625,14 +632,15 @@ AstrBot 市场按「一个仓库根目录一个 `metadata.yaml`」安装，因�
 
 | 仓库 | 内容 | 版本 |
 | --- | --- | --- |
-| `zcz712/astrbot_plugin_points` | 新建，积分插件全部代码 | v1.0.0 |
-| `zcz712/astrbot_plugin_echo_cave` | 原仓库，移除积分/签到 | v2.0.0 |
+| `zcz712/astrbot_plugin_points` | 积分插件全部代码 | v1.0.2 |
+| `zcz712/astrbot_plugin_echo_chamber` | 回声洞（v2.1.0 起的新市场身份） | v2.1.0 |
+| `zcz712/astrbot_plugin_echo_cave` | 旧仓库，保留归档 | v2.0.1 |
 
 发布顺序：
 
-1. 先发 `astrbot_plugin_points v1.0.0`；
-2. 再发 `astrbot_plugin_echo_cave v2.0.0`；
-3. 两边 README 互相链接，回声洞 README 首行注明「需要积分插件才能签到」。
+1. 先发 `astrbot_plugin_points`；
+2. 再发 `astrbot_plugin_echo_chamber`；
+3. 两边 README 互相链接，回声洞 README 注明积分插件是可选的收费联动依赖。
 
 版本约束：
 

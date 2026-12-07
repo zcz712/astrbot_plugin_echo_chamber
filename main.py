@@ -1,4 +1,4 @@
-"""回声洞插件（astrbot_plugin_echo_cave）v2。
+"""回声洞插件（astrbot_plugin_echo_chamber）v2.1。
 
 作者：涨伥子
 
@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import json
 import random
 import re
 import uuid
@@ -41,6 +42,7 @@ try:  # 正常安装时，AstrBot 以 data.plugins.<插件名>.main 的方式导
         DATA_FILE_NAME,
         MODE_ANONYMOUS,
         MODE_PUBLIC,
+        PLUGIN_NAME,
         STATUS_APPROVED,
         STATUS_PENDING,
         STATUS_REJECTED,
@@ -62,6 +64,7 @@ except ImportError:  # pragma: no cover - 以顶层模块加载时（例如单�
         DATA_FILE_NAME,
         MODE_ANONYMOUS,
         MODE_PUBLIC,
+        PLUGIN_NAME,
         STATUS_APPROVED,
         STATUS_PENDING,
         STATUS_REJECTED,
@@ -79,7 +82,19 @@ except ImportError:  # pragma: no cover - 以顶层模块加载时（例如单�
         get_points_api,
     )
 
-PLUGIN_NAME = "astrbot_plugin_echo_cave"
+LEGACY_PLUGIN_NAME = "astrbot_plugin_echo_cave"
+LEGACY_CONFIG_KEYS = (
+    "admin_qq",
+    "admin_group",
+    "submit_cost",
+    "require_points",
+    "min_length",
+    "max_length",
+    "max_nickname_length",
+    "page_size",
+    "notify_submitter",
+    "timezone",
+)
 
 STATUS_LABELS = {
     STATUS_PENDING: "待审核",
@@ -123,6 +138,19 @@ def _resolve_data_dir() -> Path:
     return resolve_data_dir()
 
 
+def _legacy_config_path() -> Path | None:
+    """旧插件名的配置文件路径（用于 v2.1.0 改名后的配置迁移）。"""
+    try:
+        from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+    except ImportError:  # pragma: no cover
+        return None
+    return (
+        Path(get_astrbot_data_path())
+        / "config"
+        / f"{LEGACY_PLUGIN_NAME}_config.json"
+    )
+
+
 def _sanitize_content(text: str) -> str:
     """清理投稿内容中的控制字符，避免破坏消息结构。"""
     kept = []
@@ -162,6 +190,7 @@ class EchoCavePlugin(Star):
     async def initialize(self) -> None:
         """迁移旧数据、必要时归档，并对账未完成的积分结算。"""
         self._data_dir.mkdir(parents=True, exist_ok=True)
+        await self._migrate_legacy_config()
         if not self._admin_targets():
             logger.warning(
                 "回声洞：尚未配置「审核 QQ」或「审核群」，投稿将无法发送给管理员审核。",
@@ -172,6 +201,64 @@ class EchoCavePlugin(Star):
         archive_legacy_file(self._data_dir)
         await self._reconcile_payments()
         logger.info("回声洞插件已加载，数据目录：%s", self._data_dir)
+
+    def _config_uses_defaults(self) -> bool:
+        """新配置是否仍是默认值（用于判断能否安全迁移旧配置）。"""
+        return (
+            not str(self.config.get("admin_qq") or "").strip()
+            and not str(self.config.get("admin_group") or "").strip()
+            and self._cfg_int("submit_cost", 30) == 30
+            and self._require_points() is True
+            and self._cfg_int("min_length", 1) == 1
+            and self._cfg_int("max_length", 200) == 200
+            and self._cfg_int("max_nickname_length", 12) == 12
+            and self._cfg_int("page_size", 5) == 5
+            and bool(self.config.get("notify_submitter", True)) is True
+            and not str(self.config.get("timezone") or "").strip()
+        )
+
+    async def _migrate_legacy_config(self) -> bool:
+        """v2.1.0 改名后，把旧插件名下的配置一次性迁移到新配置。
+
+        只在旧配置文件存在、新配置仍是默认值时不覆盖用户已经设置过的新配置。
+        """
+        path = _legacy_config_path()
+        if path is None or not path.exists():
+            return False
+        if not self._config_uses_defaults():
+            return False
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            logger.exception("回声洞：读取旧配置失败：%s", path)
+            return False
+        if not isinstance(raw, dict):
+            return False
+
+        changed: dict[str, Any] = {}
+        for key in LEGACY_CONFIG_KEYS:
+            if key in raw and raw[key] != self.config.get(key):
+                self.config[key] = raw[key]
+                changed[key] = raw[key]
+        if not changed:
+            return False
+
+        saver = getattr(self.config, "save_config_async", None)
+        if saver is None:
+            logger.info("回声洞：已从旧配置迁移 %s 项（仅内存）。", len(changed))
+            return True
+        try:
+            try:
+                result = saver(changed)
+            except TypeError:
+                result = saver()
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            logger.exception("回声洞：写回迁移后的配置失败。")
+            return False
+        logger.info("回声洞：已从旧配置迁移 %s 项。", len(changed))
+        return True
 
     async def terminate(self) -> None:
         logger.info("回声洞插件已卸载。")

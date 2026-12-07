@@ -776,6 +776,88 @@ class EchoCaveTestCase(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNone(self.plugin.points_api)
 
+    # ------------------------------------------------------------------
+    # v2.1.0 市场改名
+    # ------------------------------------------------------------------
+    async def test_plugin_name_changed_but_data_dir_kept(self):
+        import echo_store
+
+        self.assertEqual(main.PLUGIN_NAME, "astrbot_plugin_echo_chamber")
+        self.assertEqual(echo_store.DATA_DIR_NAME, "astrbot_plugin_echo_cave")
+
+    async def test_legacy_config_migrated_after_rename(self):
+        old_config = self._tmpdir / "old_config.json"
+        old_config.write_text(
+            json.dumps(
+                {
+                    "admin_qq": "12345",
+                    "submit_cost": 15,
+                    "require_points": False,
+                    "min_length": 2,
+                    "timezone": "Asia/Shanghai",
+                }
+            ),
+            encoding="utf-8",
+        )
+        old_resolver = main._legacy_config_path
+        main._legacy_config_path = lambda: old_config
+        try:
+            config = SavingConfig(
+                {
+                    "admin_qq": "",
+                    "admin_group": "",
+                    "submit_cost": 30,
+                    "require_points": True,
+                    "min_length": 1,
+                    "max_length": 200,
+                    "max_nickname_length": 12,
+                    "page_size": 5,
+                    "notify_submitter": True,
+                    "timezone": "",
+                }
+            )
+            plugin = main.EchoCavePlugin(self.context, config)
+            await plugin.initialize()
+        finally:
+            main._legacy_config_path = old_resolver
+
+        self.assertEqual(config["admin_qq"], "12345")
+        self.assertEqual(config["submit_cost"], 15)
+        self.assertFalse(config["require_points"])
+        self.assertEqual(config["min_length"], 2)
+        self.assertEqual(config["timezone"], "Asia/Shanghai")
+        self.assertEqual(config.saved["admin_qq"], "12345")
+
+    async def test_legacy_config_does_not_overwrite_customized_config(self):
+        old_config = self._tmpdir / "old_config.json"
+        old_config.write_text(
+            json.dumps({"admin_qq": "12345"}), encoding="utf-8"
+        )
+        old_resolver = main._legacy_config_path
+        main._legacy_config_path = lambda: old_config
+        try:
+            config = SavingConfig(
+                {
+                    "admin_qq": "99999",
+                    "admin_group": "",
+                    "submit_cost": 30,
+                    "require_points": True,
+                    "min_length": 1,
+                    "max_length": 200,
+                    "max_nickname_length": 12,
+                    "page_size": 5,
+                    "notify_submitter": True,
+                    "timezone": "",
+                }
+            )
+            plugin = main.EchoCavePlugin(self.context, config)
+            await plugin.initialize()
+        finally:
+            main._legacy_config_path = old_resolver
+
+        self.assertEqual(config["admin_qq"], "99999")
+        self.assertIsNone(config.saved)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

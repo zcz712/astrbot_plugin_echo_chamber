@@ -35,7 +35,7 @@ class Context:
 class Star:
     """插件基类桩。"""
 
-    name = "astrbot_plugin_echo_cave"
+    name = "astrbot_plugin_echo_chamber"
     author = "test"
 
     def __init__(self, context, config=None):

@@ -47,6 +47,10 @@ from astrbot.api import logger
 
 SCHEMA_VERSION = 3
 DATA_FILE_NAME = "echoes.json"
+PLUGIN_NAME = "astrbot_plugin_echo_chamber"
+# v2.1.0 更换了插件/仓库名以避开市场旧 ID，但数据目录继续沿用旧名，
+# 保证升级后已有回声、旧 echo_cave.json 迁移与积分插件的归档逻辑都不受影响。
+DATA_DIR_NAME = "astrbot_plugin_echo_cave"
 
 STATUS_PENDING = "pending"
 STATUS_APPROVED = "approved"
@@ -62,14 +66,18 @@ PAYMENT_STATUSES = frozenset(
 
 
 def resolve_data_dir() -> Path:
-    """返回插件数据目录 ``data/plugin_data/astrbot_plugin_echo_cave``。"""
+    """返回插件数据目录 ``data/plugin_data/astrbot_plugin_echo_cave``。
+
+    目录名故意保留旧插件名（``DATA_DIR_NAME``），这样 v2.1.0 改名后仍然
+    读取原 ``echoes.json``，不会把用户已有的回声留在旧目录里。
+    """
     try:
         from astrbot.core.utils.astrbot_path import get_astrbot_data_path
     except ImportError:  # pragma: no cover - 仅用于脱离 AstrBot 的单元测试
         root = Path("data")
     else:
         root = Path(get_astrbot_data_path())
-    return root / "plugin_data" / "astrbot_plugin_echo_cave"
+    return root / "plugin_data" / DATA_DIR_NAME
 
 
 def default_payment() -> dict[str, Any]:

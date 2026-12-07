@@ -162,7 +162,7 @@ class TwoPluginIntegrationTest(unittest.IsolatedAsyncioTestCase):
         points = self.points_main.PointsPlugin(self.context, points_config)
         await points.initialize()
         async with points.store.links_transaction() as data:
-            data.setdefault("links", {})["astrbot_plugin_echo_cave"] = True
+            data.setdefault("links", {})[self.echo_main.PLUGIN_NAME] = True
         self.context.registered["astrbot_plugin_points"] = SimpleNamespace(
             activated=True, star_cls=points
         )
@@ -240,7 +240,7 @@ class TwoPluginIntegrationTest(unittest.IsolatedAsyncioTestCase):
         points, echo = await self.build_plugins(cost=30)
         try:
             async with points.store.links_transaction() as data:
-                data["links"].pop("astrbot_plugin_echo_cave", None)
+                data["links"].pop(self.echo_main.PLUGIN_NAME, None)
             texts = await collect(
                 echo.cmd_submit, FakeEvent("回声投稿 取消链接后免费")
             )

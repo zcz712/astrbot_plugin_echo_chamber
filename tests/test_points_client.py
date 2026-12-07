@@ -27,7 +27,7 @@ sys.path.insert(0, str(PLUGIN_DIR))
 
 import points_client  # noqa: E402
 
-ECHO_PLUGIN = "astrbot_plugin_echo_cave"
+ECHO_PLUGIN = "astrbot_plugin_echo_chamber"
 
 
 class FakeContext:
@@ -47,7 +47,7 @@ class PointsClientTestCase(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.context = FakeContext()
         self.fake = FakePointsAPI()
-        self.fake.link("astrbot_plugin_echo_cave")
+        self.fake.link(ECHO_PLUGIN)
         self.fake.set_points("aiocqhttp:10001", 100)
         self.client = points_client.PointsClient(self.context)
 
@@ -78,10 +78,10 @@ class PointsClientTestCase(unittest.IsolatedAsyncioTestCase):
     # ------------------------------------------------------------------
     async def test_is_linked(self):
         self.context.register(self.fake)
-        self.assertTrue(await self.client.is_linked("astrbot_plugin_echo_cave"))
+        self.assertTrue(await self.client.is_linked(ECHO_PLUGIN))
         self.assertFalse(await self.client.is_linked("other_plugin"))
         self.context.registered.clear()
-        self.assertFalse(await self.client.is_linked("astrbot_plugin_echo_cave"))
+        self.assertFalse(await self.client.is_linked(ECHO_PLUGIN))
 
     async def test_resolve_mode_missing_plugin(self):
         api, mode, reason = await self.client.resolve_mode(True, ECHO_PLUGIN)

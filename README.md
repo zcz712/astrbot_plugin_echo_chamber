@@ -1,6 +1,12 @@
-# astrbot_plugin_echo_cave（回声洞）
+# astrbot_plugin_echo_chamber（回声洞）
 
 匿名 / 公开投稿 AstrBot 插件：投稿进入审核，通过后进入回声洞，任何人都可以随机抽取。
+
+> **v2.1.0 市场重命名**：插件技术名与仓库名从 `astrbot_plugin_echo_cave` 改为
+> `astrbot_plugin_echo_chamber`，用于避开旧市场 ID 的软删除占用。
+> 显示名仍是「回声洞」，**数据目录继续沿用旧名** `astrbot_plugin_echo_cave`，
+> 已有回声与旧 `echo_cave.json` 迁移不受影响。旧仓库
+> [`astrbot_plugin_echo_cave`](https://github.com/zcz712/astrbot_plugin_echo_cave) 保留归档。
 
 > **v2.0.0 拆分说明**：签到与积分已拆到独立的
 > [`astrbot_plugin_points`](https://github.com/zcz712/astrbot_plugin_points)（积分中心）。
@@ -35,14 +41,13 @@
 
 ## 安装
 
-1. 将本目录放到 AstrBot 的 `data/plugins/astrbot_plugin_echo_cave/`；
+1. 将本目录放到 AstrBot 的 `data/plugins/astrbot_plugin_echo_chamber/`；
 2. 如需签到攒积分，再安装 `astrbot_plugin_points`；
-3. 在 WebUI 的「积分中心」页面把回声洞插件「链接」打开（或直接编辑
-   `data/plugin_data/astrbot_plugin_points/links.json`）；
+3. 在 WebUI 的「积分中心」页面把「回声洞」插件链接打开（新市场 ID 为
+   `astrbot_plugin_echo_chamber`）；
 4. 在回声洞配置里按需设置 `require_points` 与 `submit_cost`。
 
-发布顺序建议：先发积分插件 v1.0.0，再发回声洞 v2.0.0。两者都要求
-AstrBot `>=4.30.0`。
+发布顺序建议：先发积分插件，再发回声洞；两者都要求 AstrBot `>=4.30.0`。
 
 ## 配置
 
@@ -62,7 +67,7 @@ AstrBot `>=4.30.0`。
 
 ## 数据
 
-- 回声：`data/plugin_data/astrbot_plugin_echo_cave/echoes.json`（schema v3）；
+- 回声：`data/plugin_data/astrbot_plugin_echo_cave/echoes.json`（schema v3，沿用旧目录名）；
 - 积分：`data/plugin_data/astrbot_plugin_points/points.json`；
 - 链接：`data/plugin_data/astrbot_plugin_points/links.json`。
 
@@ -87,6 +92,18 @@ AstrBot `>=4.30.0`。
 5. 在积分插件里重新填写 `checkin_points`、`timezone`；在回声洞配置里补
    `require_points`（默认开）。
 
+## 从旧市场插件升级到 v2.1.0
+
+新市场身份是 `zcz712/astrbot_plugin_echo_chamber`，与旧的
+`astrbot_plugin_echo_cave` 是两个插件条目：
+
+- 数据目录不变，回声数据无需搬动；
+- 首次启动会尝试从旧配置
+  `data/config/astrbot_plugin_echo_cave_config.json` 自动迁移配置；
+  如果新配置已经被修改过，则不会覆盖，请手动复制旧配置；
+- 需要在「积分中心 → 插件链接」里重新链接新插件；
+- 旧市场条目不会自动更新，确认新插件正常后可停用/卸载旧插件。
+
 回滚：停用积分插件、恢复回声洞 v1.4.2；旧版本只读旧文件，可正常签到/投稿。
 拆分后新增数据不会自动合并回旧文件，回滚前请先备份/导出。
 
@@ -95,7 +112,7 @@ AstrBot `>=4.30.0`。
 v2 保留一个只读代理属性，给第三方一个版本的迁移期：
 
 ```python
-meta = context.get_registered_star("astrbot_plugin_echo_cave")
+meta = context.get_registered_star("astrbot_plugin_echo_chamber")
 api = meta.star_cls.points_api if meta and meta.star_cls else None  # 可能为 None
 ```
 
@@ -107,7 +124,7 @@ meta = context.get_registered_star("astrbot_plugin_points")
 api = meta.star_cls.points_api if meta and meta.star_cls else None
 ```
 
-计划在回声洞 v2.1 / v3 移除代理。
+计划在后续版本移除代理。
 
 ## 测试
 
