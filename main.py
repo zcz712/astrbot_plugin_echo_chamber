@@ -49,7 +49,11 @@ try:  # 正常安装时，AstrBot 以 data.plugins.<插件名>.main 的方式导
         EchoCaveStore,
         resolve_data_dir,
     )
-    from .migration import archive_legacy_file, migrate_legacy_echoes
+    from .migration import (
+        archive_legacy_file,
+        migrate_existing_echoes,
+        migrate_legacy_echoes,
+    )
     from .points_client import (
         InsufficientPointsError,
         PointsClient,
@@ -73,6 +77,7 @@ except ImportError:  # pragma: no cover - 以顶层模块加载时（例如单�
     )
     from migration import (  # type: ignore[no-redef]
         archive_legacy_file,
+        migrate_existing_echoes,
         migrate_legacy_echoes,
     )
     from points_client import (  # type: ignore[no-redef]
@@ -139,7 +144,7 @@ def _resolve_data_dir() -> Path:
 
 
 def _legacy_config_path() -> Path | None:
-    """旧插件名的配置文件路径（用于 v2.1.0 改名后的配置迁移）。"""
+    """旧插件名的配置文件路径（用于 v2.1.x 改名后的配置迁移）。"""
     try:
         from astrbot.core.utils.astrbot_path import get_astrbot_data_path
     except ImportError:  # pragma: no cover
@@ -195,6 +200,7 @@ class EchoCavePlugin(Star):
             logger.warning(
                 "回声洞：尚未配置「审核 QQ」或「审核群」，投稿将无法发送给管理员审核。",
             )
+        await migrate_existing_echoes(self._store, self._data_dir)
         migrated = await migrate_legacy_echoes(self._store, self._data_dir)
         if migrated:
             logger.info("回声洞：迁移了 %s 条旧回声。", migrated)
@@ -218,7 +224,7 @@ class EchoCavePlugin(Star):
         )
 
     async def _migrate_legacy_config(self) -> bool:
-        """v2.1.0 改名后，把旧插件名下的配置一次性迁移到新配置。
+        """v2.1.x 改名后，把旧插件名下的配置一次性迁移到新配置。
 
         只在旧配置文件存在、新配置仍是默认值时不覆盖用户已经设置过的新配置。
         """

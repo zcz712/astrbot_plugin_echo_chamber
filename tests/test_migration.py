@@ -36,6 +36,9 @@ class MigrationTestCase(unittest.IsolatedAsyncioTestCase):
         self._tmpdir = TMP_ROOT / f"migration-{id(self)}"
         shutil.rmtree(self._tmpdir, ignore_errors=True)
         self.data_dir = (
+            self._tmpdir / "data" / "plugin_data" / "astrbot_plugin_echo_chamber"
+        )
+        self.old_data_dir = (
             self._tmpdir / "data" / "plugin_data" / "astrbot_plugin_echo_cave"
         )
         self.data_dir.mkdir(parents=True)
@@ -85,6 +88,75 @@ class MigrationTestCase(unittest.IsolatedAsyncioTestCase):
         # 只读迁移
         self.assertTrue(legacy_path.exists())
         self.assertTrue(json.loads(legacy_path.read_text(encoding="utf-8"))["users"])
+
+    async def test_migrate_legacy_file_from_old_plugin_dir(self):
+        self.old_data_dir.mkdir(parents=True)
+        old_path = self.old_data_dir / "echo_cave.json"
+        old_path.write_text(
+            json.dumps(
+                {"echoes": {"7": {"id": 7, "content": "旧目录回声"}}},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        migrated = await migration.migrate_legacy_echoes(
+            self.store, self.data_dir
+        )
+        self.assertEqual(migrated, 1)
+        data = await self.store.read()
+        self.assertEqual(data["echoes"]["7"]["content"], "旧目录回声")
+        self.assertTrue(old_path.exists())
+
+    async def test_migrate_existing_echoes_from_old_plugin_dir(self):
+        self.old_data_dir.mkdir(parents=True)
+        old_echoes = self.old_data_dir / "echoes.json"
+        old_echoes.write_text(
+            json.dumps(
+                {
+                    "schema_version": 3,
+                    "next_id": 2,
+                    "echoes": {
+                        "1": {
+                            "id": 1,
+                            "content": "旧目录 echoes.json",
+                            "status": "approved",
+                        }
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        migrated = await migration.migrate_existing_echoes(
+            self.store, self.data_dir
+        )
+        self.assertEqual(migrated, 1)
+        data = await self.store.read()
+        self.assertEqual(
+            data["echoes"]["1"]["content"], "旧目录 echoes.json"
+        )
+        self.assertTrue(old_echoes.exists())
+
+    async def test_new_echoes_wins_over_old_dir(self):
+        async with self.store.transaction() as data:
+            data["echoes"]["1"] = {
+                "id": 1,
+                "content": "新目录",
+                "status": "approved",
+            }
+        self.old_data_dir.mkdir(parents=True)
+        (self.old_data_dir / "echoes.json").write_text(
+            json.dumps(
+                {"echoes": {"1": {"id": 1, "content": "旧目录"}}},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            await migration.migrate_existing_echoes(self.store, self.data_dir), 0
+        )
+        data = await self.store.read()
+        self.assertEqual(data["echoes"]["1"]["content"], "新目录")
 
     async def test_migrate_is_idempotent(self):
         self.write_legacy({"echoes": {"1": {"id": 1, "content": "旧"}}})
@@ -153,6 +225,28 @@ class MigrationTestCase(unittest.IsolatedAsyncioTestCase):
         points_dir.mkdir()
         (points_dir / "points.json").write_text("{}", encoding="utf-8")
         self.assertIsNone(migration.archive_legacy_file(self.data_dir))
+
+    async def test_archive_legacy_file_in_new_and_old_dirs(self):
+        async with self.store.transaction():
+            pass
+        points_dir = self.data_dir.parent / "astrbot_plugin_points"
+        points_dir.mkdir()
+        (points_dir / "points.json").write_text("{}", encoding="utf-8")
+        new_legacy = self.write_legacy({"echoes": {}})
+        self.old_data_dir.mkdir(parents=True)
+        old_legacy = self.old_data_dir / "echo_cave.json"
+        old_legacy.write_text('{"echoes": {}}', encoding="utf-8")
+
+        target = migration.archive_legacy_file(self.data_dir)
+        self.assertIsNotNone(target)
+        self.assertFalse(new_legacy.exists())
+        self.assertFalse(old_legacy.exists())
+        self.assertEqual(
+            len(list(self.data_dir.glob("echo_cave.json.migrated-*"))), 1
+        )
+        self.assertEqual(
+            len(list(self.old_data_dir.glob("echo_cave.json.migrated-*"))), 1
+        )
 
     async def test_archive_without_legacy_file(self):
         self.assertIsNone(migration.archive_legacy_file(self.data_dir))

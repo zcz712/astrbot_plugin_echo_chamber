@@ -168,6 +168,9 @@ class EchoCaveTestCase(unittest.IsolatedAsyncioTestCase):
         self._tmpdir = self.TMP_ROOT / f"case-{uuid.uuid4().hex[:8]}"
         self._tmpdir.mkdir()
         self._data_dir = (
+            self._tmpdir / "data" / "plugin_data" / "astrbot_plugin_echo_chamber"
+        )
+        self._old_data_dir = (
             self._tmpdir / "data" / "plugin_data" / "astrbot_plugin_echo_cave"
         )
         self._old_resolver = main._resolve_data_dir
@@ -777,13 +780,72 @@ class EchoCaveTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.plugin.points_api)
 
     # ------------------------------------------------------------------
-    # v2.1.0 市场改名
+    # v2.1.x 市场改名
     # ------------------------------------------------------------------
-    async def test_plugin_name_changed_but_data_dir_kept(self):
+    async def test_plugin_name_and_data_dir_match(self):
         import echo_store
 
         self.assertEqual(main.PLUGIN_NAME, "astrbot_plugin_echo_chamber")
-        self.assertEqual(echo_store.DATA_DIR_NAME, "astrbot_plugin_echo_cave")
+        self.assertEqual(echo_store.DATA_DIR_NAME, "astrbot_plugin_echo_chamber")
+        self.assertEqual(
+            echo_store.LEGACY_DATA_DIR_NAME, "astrbot_plugin_echo_cave"
+        )
+
+    async def test_initialize_migrates_existing_echoes_from_old_dir(self):
+        self._old_data_dir.mkdir(parents=True)
+        old_echo = {
+            "schema_version": 3,
+            "next_id": 3,
+            "echoes": {
+                "2": {
+                    "id": 2,
+                    "content": "旧目录里的回声",
+                    "mode": "anonymous",
+                    "status": "approved",
+                    "payment": {"mode": "free", "status": "none"},
+                }
+            },
+        }
+        (self._old_data_dir / "echoes.json").write_text(
+            json.dumps(old_echo, ensure_ascii=False), encoding="utf-8"
+        )
+        await self.plugin.initialize()
+        data = self.read_data()
+        self.assertEqual(data["echoes"]["2"]["content"], "旧目录里的回声")
+        self.assertTrue((self._old_data_dir / "echoes.json").exists())
+
+    async def test_initialize_migrates_legacy_file_from_old_dir(self):
+        self._old_data_dir.mkdir(parents=True)
+        (self._old_data_dir / "echo_cave.json").write_text(
+            json.dumps(
+                {
+                    "next_id": 4,
+                    "users": {},
+                    "echoes": {
+                        "3": {"id": 3, "content": "旧版回声", "status": "approved"}
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        await self.plugin.initialize()
+        data = self.read_data()
+        self.assertEqual(data["echoes"]["3"]["content"], "旧版回声")
+        self.assertEqual(
+            data["echoes"]["3"]["payment"], {"mode": "free", "status": "none"}
+        )
+
+    async def test_new_data_dir_is_not_overwritten_by_old(self):
+        self._old_data_dir.mkdir(parents=True)
+        (self._old_data_dir / "echoes.json").write_text(
+            '{"schema_version": 3, "next_id": 2, "echoes": {}}',
+            encoding="utf-8",
+        )
+        await self.submit("新目录已有的回声")
+        await self.plugin.initialize()
+        data = self.read_data()
+        self.assertEqual(data["echoes"]["1"]["content"], "新目录已有的回声")
 
     async def test_legacy_config_migrated_after_rename(self):
         old_config = self._tmpdir / "old_config.json"

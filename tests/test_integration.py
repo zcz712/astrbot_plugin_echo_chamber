@@ -131,9 +131,11 @@ class TwoPluginIntegrationTest(unittest.IsolatedAsyncioTestCase):
         shutil.rmtree(self._tmpdir, ignore_errors=True)
         self._tmpdir.mkdir(parents=True)
         self.data_root = self._tmpdir / "data" / "plugin_data"
-        self.echo_dir = self.data_root / "astrbot_plugin_echo_cave"
+        self.echo_dir = self.data_root / "astrbot_plugin_echo_chamber"
+        self.old_echo_dir = self.data_root / "astrbot_plugin_echo_cave"
         self.points_dir = self.data_root / "astrbot_plugin_points"
         self.echo_dir.mkdir(parents=True)
+        self.old_echo_dir.mkdir(parents=True)
         self.context = FakeContext()
         self.points_main = load_points_module()
         self.echo_main = load_echo_module()
@@ -279,7 +281,7 @@ class TwoPluginIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 }
             },
         }
-        old_path = self.echo_dir / "echo_cave.json"
+        old_path = self.old_echo_dir / "echo_cave.json"
         old_path.write_text(
             json.dumps(legacy, ensure_ascii=False), encoding="utf-8"
         )
@@ -315,7 +317,7 @@ class TwoPluginIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 {"mode": "free", "status": "none"},
             )
             self.assertFalse(old_path.exists(), "两边就绪后应归档旧文件")
-            archived = list(self.echo_dir.glob("echo_cave.json.migrated-*"))
+            archived = list(self.old_echo_dir.glob("echo_cave.json.migrated-*"))
             self.assertEqual(len(archived), 1)
         finally:
             await points.terminate()

@@ -2,10 +2,12 @@
 
 匿名 / 公开投稿 AstrBot 插件：投稿进入审核，通过后进入回声洞，任何人都可以随机抽取。
 
-> **v2.1.0 市场重命名**：插件技术名与仓库名从 `astrbot_plugin_echo_cave` 改为
+> **v2.1.x 市场重命名**：插件技术名与仓库名从 `astrbot_plugin_echo_cave` 改为
 > `astrbot_plugin_echo_chamber`，用于避开旧市场 ID 的软删除占用。
-> 显示名仍是「回声洞」，**数据目录继续沿用旧名** `astrbot_plugin_echo_cave`，
-> 已有回声与旧 `echo_cave.json` 迁移不受影响。旧仓库
+> 显示名仍是「回声洞」，数据目录改为标准路径
+> `data/plugin_data/astrbot_plugin_echo_chamber`；首次启动会自动从旧目录
+> `data/plugin_data/astrbot_plugin_echo_cave` 迁移已有回声，旧目录保留为备份。
+> 旧仓库
 > [`astrbot_plugin_echo_cave`](https://github.com/zcz712/astrbot_plugin_echo_cave) 保留归档。
 
 > **v2.0.0 拆分说明**：签到与积分已拆到独立的
@@ -67,7 +69,8 @@
 
 ## 数据
 
-- 回声：`data/plugin_data/astrbot_plugin_echo_cave/echoes.json`（schema v3，沿用旧目录名）；
+- 回声：`data/plugin_data/astrbot_plugin_echo_chamber/echoes.json`（schema v3）；
+- 旧回声目录：`data/plugin_data/astrbot_plugin_echo_cave/`（首次启动后保留为备份）；
 - 积分：`data/plugin_data/astrbot_plugin_points/points.json`；
 - 链接：`data/plugin_data/astrbot_plugin_points/links.json`。
 
@@ -92,12 +95,14 @@
 5. 在积分插件里重新填写 `checkin_points`、`timezone`；在回声洞配置里补
    `require_points`（默认开）。
 
-## 从旧市场插件升级到 v2.1.0
+## 从旧市场插件升级到 v2.1.x
 
 新市场身份是 `zcz712/astrbot_plugin_echo_chamber`，与旧的
 `astrbot_plugin_echo_cave` 是两个插件条目：
 
-- 数据目录不变，回声数据无需搬动；
+- 首次启动会把旧目录里的 `echoes.json` 复制到新目录；若旧目录只有
+  `echo_cave.json`，则按旧数据迁移逻辑写入新目录；新目录已有数据时不会被覆盖；
+- 旧目录保留为备份，确认无误后可手动删除；
 - 首次启动会尝试从旧配置
   `data/config/astrbot_plugin_echo_cave_config.json` 自动迁移配置；
   如果新配置已经被修改过，则不会覆盖，请手动复制旧配置；
