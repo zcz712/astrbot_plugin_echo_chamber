@@ -14,8 +14,10 @@
 依赖方向：回声洞 → 积分插件（单向）。未安装积分插件时本插件仍可独立运行。
 
 关于「不破坏缓存」：
-1. 提示词缓存：本插件只注册普通指令处理器，不注册 on_llm_request 等钩子，
-   也不会修改 system_prompt / extra_user_content_parts / 对话上下文。
+1. 提示词缓存：本插件注册普通指令处理器与一个全消息监听器（仅识别「引用审批卡片
+   回复通过/拒绝」的场景，其余消息立即跳过，不产生任何回复），
+   不注册 on_llm_request 等钩子，也不会修改
+   system_prompt / extra_user_content_parts / 对话上下文。
 2. 数据缓存：每次读写都从磁盘读取最新文件，写入使用「临时文件 + os.replace
    原子替换」，并在 asyncio.Lock 下串行执行。
 """
@@ -38,6 +40,7 @@ from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star
 
 try:  # 正常安装时，AstrBot 以 data.plugins.<插件名>.main 的方式导入
+    from .echo_admin import EchoAdminAPI
     from .echo_store import (
         DATA_FILE_NAME,
         MODE_ANONYMOUS,
@@ -48,6 +51,8 @@ try:  # 正常安装时，AstrBot 以 data.plugins.<插件名>.main 的方式导
         STATUS_REJECTED,
         EchoCaveStore,
         resolve_data_dir,
+        sanitize_content,
+        sanitize_nickname,
     )
     from .migration import (
         archive_legacy_file,
@@ -64,6 +69,7 @@ except ImportError:  # pragma: no cover - 以顶层模块加载时（例如单�
     import sys as _sys
 
     _sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from echo_admin import EchoAdminAPI  # type: ignore[no-redef]
     from echo_store import (  # type: ignore[no-redef]
         DATA_FILE_NAME,
         MODE_ANONYMOUS,
@@ -74,6 +80,8 @@ except ImportError:  # pragma: no cover - 以顶层模块加载时（例如单�
         STATUS_REJECTED,
         EchoCaveStore,
         resolve_data_dir,
+        sanitize_content,
+        sanitize_nickname,
     )
     from migration import (  # type: ignore[no-redef]
         archive_legacy_file,
@@ -126,6 +134,19 @@ STATUS_FILTER_ALIASES: dict[str, str] = {
 APPROVE_WORDS = {"通过", "同意", "批准", "approve", "pass", "ok", "yes", "y", "1"}
 REJECT_WORDS = {"拒绝", "驳回", "reject", "deny", "no", "n", "0"}
 
+# 引用审批：只认中文指令，降低英文聊天误触发概率
+QUOTE_APPROVE_WORDS = ("通过", "同意", "批准")
+QUOTE_REJECT_WORDS = ("拒绝", "驳回")
+# 审批卡片的固定特征行（_render_review_message 输出的首行）
+QUOTE_REVIEW_CARD_MARK = "收到一条回声洞投稿"
+QUOTE_ECHO_ID_RE = re.compile(r"编号\s*[:：]\s*[#＃]?(\d+)")
+# 群聊引用回复可能自动附带 @机器人，解析审核文本前先清理
+QUOTE_CQ_CODE_RE = re.compile(r"\[CQ:[^\]]*\]")
+QUOTE_AT_MENTION_RE = re.compile(r"[@＠][^@＠\s]{1,32}?[\(（]\d{1,12}[\)）]")
+QUOTE_AT_DIGIT_RE = re.compile(r"[@＠]\d{1,12}")
+QUOTE_AT_GENERIC_RE = re.compile(r"[@＠][^\s@＠]{1,32}")
+QUOTE_REASON_SEPARATORS = "：:，,、；;－—- \t"
+
 MAX_PREVIEW_LEN = 36
 
 # 公开投稿时，最后一行写「昵称：xxx」即可自定义昵称
@@ -157,16 +178,8 @@ def _legacy_config_path() -> Path | None:
 
 
 def _sanitize_content(text: str) -> str:
-    """清理投稿内容中的控制字符，避免破坏消息结构。"""
-    kept = []
-    for char in text:
-        if char in ("\n", "\t"):
-            kept.append(char)
-        elif char == "\u200b" or char == "\ufeff" or ord(char) < 32 or ord(char) == 127:
-            continue
-        else:
-            kept.append(char)
-    return "".join(kept).strip()
+    """清理投稿内容中的控制字符；兼容旧引用，见 :mod:`echo_store`。"""
+    return sanitize_content(text)
 
 
 class EchoCavePlugin(Star):
@@ -178,6 +191,8 @@ class EchoCavePlugin(Star):
         self._data_dir = _resolve_data_dir()
         self._store = EchoCaveStore(self._data_dir / DATA_FILE_NAME)
         self._points = PointsClient(context)
+        # 后台管理接口（供积分中心面板调用；面板未安装时无副作用）
+        self.echo_admin_api = EchoAdminAPI(self)
 
     @property
     def store(self) -> EchoCaveStore:
@@ -410,12 +425,12 @@ class EchoCavePlugin(Star):
             return []
 
         platform_id = self._resolve_platform_id(event)
-        targets: list[str] = []
-        if qq:
-            targets.append(f"{platform_id}:FriendMessage:{qq}")
+        # 已配置审核群时只发到群，不再向审核 QQ 私聊重复发送
         if group:
-            targets.append(f"{platform_id}:GroupMessage:{group}")
-        return targets
+            return [f"{platform_id}:GroupMessage:{group}"]
+        if qq:
+            return [f"{platform_id}:FriendMessage:{qq}"]
+        return []
 
     def _tz(self) -> tzinfo:
         name = str(self.config.get("timezone") or "").strip()
@@ -781,8 +796,8 @@ class EchoCavePlugin(Star):
 
     @staticmethod
     def _sanitize_nickname(text: str) -> str:
-        cleaned = _sanitize_content(str(text or "")).replace("\n", " ")
-        return " ".join(cleaned.split())
+        """清洗昵称类单行文本；兼容旧引用，见 :mod:`echo_store`。"""
+        return sanitize_nickname(text)
 
     @staticmethod
     def _default_nickname(event: AstrMessageEvent) -> str:
@@ -822,6 +837,7 @@ class EchoCavePlugin(Star):
                 "────────",
                 f"通过：{prefix}回声审核 通过 {echo['id']}",
                 f"拒绝：{prefix}回声审核 拒绝 {echo['id']} 理由",
+                "快捷：引用本消息回复「通过」或「拒绝 理由」",
             ]
         )
 
@@ -852,9 +868,7 @@ class EchoCavePlugin(Star):
             )
         else:
             author_line = "—— 匿名"
-        yield event.plain_result(
-            f"📜 回声洞 #{echo['id']}\n{echo['content']}\n{author_line}"
-        )
+        yield event.plain_result(f"📜 回声洞\n{echo['content']}\n{author_line}")
 
     # ------------------------------------------------------------------
     # 我的投稿
@@ -981,10 +995,55 @@ class EchoCavePlugin(Star):
             return
 
         reason = " ".join(tokens[2:]).strip()
-        reviewer = (
+        updated, error = await self._perform_review(
+            echo_id,
+            approve=approve,
+            reason=reason,
+            reviewer=self._reviewer_label(event),
+        )
+        if error:
+            yield event.plain_result(error)
+            return
+        yield event.plain_result(self._review_result_text(echo_id, approve, reason))
+
+    def _review_usage(self) -> str:
+        prefix = self._command_prefix()
+        return (
+            f"用法：\n{prefix}回声审核 通过 编号\n{prefix}回声审核 拒绝 编号 [理由]\n"
+            "快捷：引用审批消息回复「通过」或「拒绝 理由」也可审核"
+        )
+
+    def _reviewer_label(self, event: AstrMessageEvent) -> str:
+        return (
             f"{event.get_sender_name() or event.get_sender_id()}"
             f"（{event.get_sender_id()}）"
         )
+
+    def _review_result_text(self, echo_id: int, approve: bool, reason: str) -> str:
+        if approve:
+            return f"✅ 已通过 #{echo_id}，已进入回声洞。"
+        if reason:
+            return f"❌ 已拒绝 #{echo_id}，理由：{reason}"
+        return (
+            f"❌ 已拒绝 #{echo_id}（未填写理由）。\n"
+            f"提示：引用审批消息回复「拒绝 理由」"
+            f"或发送 {self._command_prefix()}回声审核 拒绝 {echo_id} 理由 "
+            f"可以附带拒绝原因。"
+        )
+
+    async def _perform_review(
+        self,
+        echo_id: int,
+        *,
+        approve: bool,
+        reason: str = "",
+        reviewer: str = "",
+        notify: bool = True,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """共用审核事务。返回 ``(updated_echo, error)``；成功时 ``error`` 为空。
+
+        指令审核、引用审核与面板管理接口共用，保证状态流转与通知行为一致。
+        """
         updated: dict[str, Any] | None = None
         error = ""
 
@@ -1008,29 +1067,221 @@ class EchoCavePlugin(Star):
                 updated = dict(echo)
 
         if error:
-            yield event.plain_result(error)
-            return
-        if updated is None:  # pragma: no cover
-            yield event.plain_result(f"审核 #{echo_id} 失败，请稍后重试。")
-            return
+            return None, error
+        if updated is None:  # pragma: no cover - 事务异常保护
+            return None, f"审核 #{echo_id} 失败，请稍后重试。"
+        if notify:
+            await self._notify_review_result(updated)
+        return updated, ""
 
-        await self._notify_review_result(updated)
+    # ------------------------------------------------------------------
+    # 引用审批卡片快捷审核
+    # ------------------------------------------------------------------
+    @filter.event_message_type(filter.EventMessageType.ALL)
+    async def on_quote_review(self, event: AstrMessageEvent):
+        """引用审批消息回复「通过」或「拒绝 理由」快捷审核。
 
-        if approve:
-            yield event.plain_result(f"✅ 已通过 #{echo_id}，已进入回声洞。")
+        仅在「引用了机器人发出的审批卡片 + 文本是指令」时才处理并停止事件
+        传播；其余消息直接跳过，不影响其它插件与 LLM。
+        """
+        try:
+            handled, reply_text = await self._handle_quote_review(event)
+        except Exception:
+            logger.exception("回声洞：处理引用审核失败。")
+            self._stop_event(event)
+            yield event.plain_result(
+                "引用审核失败，请改用「回声审核 通过|拒绝 编号」指令。"
+            )
             return
-        if reason:
-            yield event.plain_result(f"❌ 已拒绝 #{echo_id}，理由：{reason}")
-            return
-        yield event.plain_result(
-            f"❌ 已拒绝 #{echo_id}（未填写理由）。\n"
-            f"提示：{self._command_prefix()}回声审核 拒绝 {echo_id} 理由 "
-            f"可以附带拒绝原因。"
+        if handled:
+            self._stop_event(event)
+            if reply_text:
+                yield event.plain_result(reply_text)
+
+    async def _handle_quote_review(
+        self, event: AstrMessageEvent
+    ) -> tuple[bool, str]:
+        """识别并执行一次引用审核。
+
+        Returns:
+            ``(handled, reply_text)``：``handled`` 表示按审核处理（调用方应
+            停止事件传播）；``reply_text`` 为需要回复的文案，可为空。
+        """
+        components = self._event_chain(event)
+        reply = self._find_reply(components)
+        if reply is None:
+            return False, ""
+
+        text = self._plain_text(components)
+        if not text.strip():
+            text = self._strip_mention_noise(event.message_str or "")
+        approve, reason = self._parse_review_directive(text)
+        if approve is None:
+            return False, ""
+
+        echo_id = self._match_review_card(self._reply_source_text(reply))
+        if echo_id is None or not self._reply_from_self(event, reply):
+            return False, ""
+
+        if not self._can_review_quote(event):
+            return True, (
+                "没有审核权限：仅 AstrBot 管理员、审核群成员或审核 QQ 可以审核。"
+            )
+
+        updated, error = await self._perform_review(
+            echo_id,
+            approve=approve,
+            reason=reason,
+            reviewer=self._reviewer_label(event),
         )
+        if error:
+            return True, error
+        return True, self._review_result_text(echo_id, approve, reason)
 
-    def _review_usage(self) -> str:
-        prefix = self._command_prefix()
-        return f"用法：\n{prefix}回声审核 通过 编号\n{prefix}回声审核 拒绝 编号 [理由]"
+    @staticmethod
+    def _event_chain(event: AstrMessageEvent) -> list[Any]:
+        """取消息链，兼容 ``get_messages()`` 与 ``message_obj.message``。"""
+        getter = getattr(event, "get_messages", None)
+        if getter is not None:
+            try:
+                components = getter()
+            except Exception:
+                components = None
+            else:
+                if components:
+                    return list(components)
+        message_obj = getattr(event, "message_obj", None)
+        message = getattr(message_obj, "message", None)
+        chain = getattr(message, "chain", None)
+        return list(chain or [])
+
+    @staticmethod
+    def _find_reply(components: list[Any]) -> Any | None:
+        for component in components:
+            if type(component).__name__ == "Reply":
+                return component
+        return None
+
+    @staticmethod
+    def _plain_text(components: list[Any]) -> str:
+        """拼接消息链里的可见文本，跳过引用与 @ 组件。"""
+        parts: list[str] = []
+        for component in components:
+            kind = type(component).__name__
+            if kind == "Reply" or kind in ("At", "AtAll"):
+                continue
+            text = getattr(component, "text", None)
+            if text:
+                parts.append(str(text))
+        return "".join(parts)
+
+    @staticmethod
+    def _reply_source_text(reply: Any) -> str:
+        """读取被引用消息的文本，依次尝试 ``message_str`` / ``text`` / ``chain``。"""
+        for attr in ("message_str", "text"):
+            raw = getattr(reply, attr, None)
+            if isinstance(raw, str) and raw.strip():
+                return raw
+        chain = getattr(reply, "chain", None)
+        if isinstance(chain, (list, tuple)):
+            parts = []
+            for component in chain:
+                if type(component).__name__ == "Reply":
+                    continue
+                text = getattr(component, "text", None)
+                if text:
+                    parts.append(str(text))
+            joined = "".join(parts)
+            if joined.strip():
+                return joined
+        return ""
+
+    def _reply_from_self(self, event: AstrMessageEvent, reply: Any) -> bool:
+        """被引用消息必须是机器人自己发出的审批卡片，防止伪造编号。"""
+        sender_id = str(getattr(reply, "sender_id", "") or "").strip()
+        if not sender_id:
+            return True
+        self_id = ""
+        getter = getattr(event, "get_self_id", None)
+        if getter is not None:
+            try:
+                self_id = str(getter() or "").strip()
+            except Exception:
+                self_id = ""
+        if not self_id:
+            message_obj = getattr(event, "message_obj", None)
+            self_id = str(getattr(message_obj, "self_id", "") or "").strip()
+        return bool(self_id) and sender_id == self_id
+
+    @staticmethod
+    def _strip_mention_noise(text: str) -> str:
+        """清理群聊引用回复自动附带的 @机器人 与 CQ 码。"""
+        cleaned = QUOTE_CQ_CODE_RE.sub(" ", text)
+        cleaned = QUOTE_AT_MENTION_RE.sub(" ", cleaned)
+        cleaned = QUOTE_AT_DIGIT_RE.sub(" ", cleaned)
+        cleaned = QUOTE_AT_GENERIC_RE.sub(" ", cleaned)
+        return cleaned
+
+    @staticmethod
+    def _parse_review_directive(text: str) -> tuple[bool | None, str]:
+        """解析审核指令文本。
+
+        Returns:
+            ``(approve, reason)``；``approve`` 为 ``None`` 表示不是审核指令。
+        """
+        lines = [line.strip() for line in str(text).splitlines()]
+        cleaned = " ".join(line for line in lines if line).strip()
+        for slash in ("/", "／"):
+            if cleaned.startswith(slash):
+                cleaned = cleaned[len(slash) :].strip()
+                break
+        if cleaned.endswith("。"):
+            cleaned = cleaned[:-1].strip()
+        if not cleaned:
+            return None, ""
+
+        if cleaned in QUOTE_APPROVE_WORDS:
+            return True, ""
+        for word in QUOTE_REJECT_WORDS:
+            if cleaned == word:
+                return False, ""
+            if cleaned.startswith(word):
+                rest = cleaned[len(word) :].strip()
+                if not rest:
+                    return False, ""
+                if rest[0] in QUOTE_REASON_SEPARATORS:
+                    rest = rest.lstrip(QUOTE_REASON_SEPARATORS).strip()
+                return False, rest
+        return None, ""
+
+    @staticmethod
+    def _match_review_card(text: str) -> int | None:
+        """判断文本是否为本插件审批卡片，并提取回声编号。"""
+        if QUOTE_REVIEW_CARD_MARK not in str(text or ""):
+            return None
+        match = QUOTE_ECHO_ID_RE.search(str(text))
+        if match is None:
+            return None
+        return int(match.group(1))
+
+    def _can_review_quote(self, event: AstrMessageEvent) -> bool:
+        """引用审核放行者：AstrBot 管理员、审核群成员、审核 QQ。"""
+        if self._is_admin(event):
+            return True
+        group = self._digits(self.config.get("admin_group"))
+        if group and self._digits(event.get_group_id()) == group:
+            return True
+        qq = self._digits(self.config.get("admin_qq"))
+        return bool(qq) and str(event.get_sender_id()) == qq
+
+    def _stop_event(self, event: AstrMessageEvent) -> None:
+        stop = getattr(event, "stop_event", None)
+        if stop is None:
+            return
+        try:
+            stop()
+        except Exception:  # pragma: no cover - 桩事件可能不支持
+            logger.exception("回声洞：停止事件传播失败。")
 
     async def _notify_review_result(self, echo: dict[str, Any]) -> None:
         """把审核结果通知给投稿人（结果不影响审核本身）。"""
@@ -1206,6 +1457,8 @@ class EchoCavePlugin(Star):
                 "",
                 "管理员指令：",
                 f"{prefix}回声审核 通过|拒绝 编号 [理由] —— 审核投稿",
+                "    引用审批消息回复「通过」或「拒绝 理由」也可审核"
+                "（管理员、审核群成员、审核 QQ）",
                 f"{prefix}回声管理 [全部|待审核|已通过|已拒绝] [页码] —— 查询全部投稿",
                 f"{prefix}删除回声 编号 —— 删除任意投稿",
                 f"{prefix}回声积分开关 开|关 —— 控制投稿是否收费",

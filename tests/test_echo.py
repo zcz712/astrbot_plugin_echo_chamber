@@ -68,6 +68,47 @@ class FakeResult:
         self.text = text
 
 
+class Plain:
+    """AstrBot Plain 组件的最小替身（类名与真实组件一致）。"""
+
+    def __init__(self, text: str) -> None:
+        self.type = "plain"
+        self.text = text
+
+
+class At:
+    """AstrBot At 组件的最小替身（类名与真实组件一致）。"""
+
+    def __init__(self, qq: str, name: str = "") -> None:
+        self.type = "at"
+        self.qq = qq
+        self.name = name
+
+
+class Reply:
+    """AstrBot Reply（引用）组件的最小替身（类名与真实组件一致）。
+
+    按需携带 ``message_str`` / ``text`` / ``chain`` / ``sender_id``，
+    模拟不同平台适配器对引用消息的字段差异。
+    """
+
+    def __init__(
+        self,
+        message_str: str | None = None,
+        chain: list | None = None,
+        sender_id: str | None = None,
+        text: str | None = None,
+    ) -> None:
+        self.type = "reply"
+        if message_str is not None:
+            self.message_str = message_str
+        if text is not None:
+            self.text = text
+        self.chain = list(chain or [])
+        if sender_id is not None:
+            self.sender_id = sender_id
+
+
 class FakeEvent:
     def __init__(
         self,
@@ -76,13 +117,18 @@ class FakeEvent:
         sender_name: str = "小明",
         umo: str = PRIVATE_UMO,
         admin: bool = False,
+        messages: list | None = None,
+        self_id: str = "88888",
     ) -> None:
         self.message_str = message_str
         self._sender_id = sender_id
         self._sender_name = sender_name
         self._umo = umo
         self._admin = admin
+        self._messages = list(messages or [])
+        self._self_id = self_id
         self.role = "admin" if admin else "member"
+        self.stopped = False
 
     def get_sender_id(self) -> str:
         return self._sender_id
@@ -98,6 +144,15 @@ class FakeEvent:
 
     def get_group_id(self) -> str:
         return self._umo.split(":", 2)[2] if "GroupMessage" in self._umo else ""
+
+    def get_messages(self) -> list:
+        return list(self._messages)
+
+    def get_self_id(self) -> str:
+        return self._self_id
+
+    def stop_event(self) -> None:
+        self.stopped = True
 
     @property
     def unified_msg_origin(self) -> str:
@@ -308,17 +363,29 @@ class EchoCaveTestCase(unittest.IsolatedAsyncioTestCase):
     async def test_admin_targets_qq_and_group(self):
         plugin = self.new_plugin(admin_qq="90000", admin_group="77777")
         texts = await self.run_command(
-            plugin.cmd_submit, self.event("回声投稿 同时发给私聊和群")
+            plugin.cmd_submit, self.event("回声投稿 同时配置时只发群")
         )
         self.assertIn("投稿成功", texts[0])
         targets = [item[0] for item in self.context.sent]
-        self.assertEqual(
-            targets,
-            [
-                "aiocqhttp:FriendMessage:90000",
-                "aiocqhttp:GroupMessage:77777",
-            ],
+        self.assertEqual(targets, ["aiocqhttp:GroupMessage:77777"])
+
+    async def test_admin_targets_only_qq(self):
+        plugin = self.new_plugin(admin_qq="90000", admin_group="")
+        texts = await self.run_command(
+            plugin.cmd_submit, self.event("回声投稿 只配置私聊")
         )
+        self.assertIn("投稿成功", texts[0])
+        targets = [item[0] for item in self.context.sent]
+        self.assertEqual(targets, ["aiocqhttp:FriendMessage:90000"])
+
+    async def test_admin_group_invalid_falls_back_to_qq(self):
+        plugin = self.new_plugin(admin_qq="90000", admin_group="不是数字")
+        texts = await self.run_command(
+            plugin.cmd_submit, self.event("回声投稿 群号非法时回退私聊")
+        )
+        self.assertIn("投稿成功", texts[0])
+        targets = [item[0] for item in self.context.sent]
+        self.assertEqual(targets, ["aiocqhttp:FriendMessage:90000"])
 
     async def test_echo_saved_when_review_message_fails(self):
         class FailingContext(FakeContext):
@@ -610,7 +677,7 @@ class EchoCaveTestCase(unittest.IsolatedAsyncioTestCase):
 
         texts = await self.run_command(self.plugin.cmd_random, self.event("回声"))
         self.assertIn("今天也要开心呀", texts[0])
-        self.assertIn("回声洞 #1", texts[0])
+        self.assertNotIn("#", texts[0])
 
     async def test_admin_reject_excludes_echo_and_notifies_reason(self):
         await self.submit("不太合适的投稿")
@@ -660,6 +727,261 @@ class EchoCaveTestCase(unittest.IsolatedAsyncioTestCase):
             self.plugin.cmd_review, self.admin_event("回声审核 通过 1")
         )
         self.assertIn("已经是「已通过」状态", texts[0])
+
+    # ------------------------------------------------------------------
+    # 引用审批卡片快捷审核
+    # ------------------------------------------------------------------
+    async def submit_and_get_card(self, content: str = "待引用审核的回声内容") -> str:
+        await self.submit(content)
+        self.assertEqual(len(self.context.sent), 1)
+        return self.context.sent[0][1]
+
+    def quote_event(self, text: str, reply, **kwargs) -> FakeEvent:
+        kwargs.setdefault("message_str", text)
+        kwargs.setdefault("messages", [reply, Plain(text)])
+        return FakeEvent(**kwargs)
+
+    async def run_quote(self, event: FakeEvent) -> list[str]:
+        return await self.run_command(self.plugin.on_quote_review, event)
+
+    async def test_quote_review_approve_by_admin(self):
+        card = await self.submit_and_get_card()
+        event = self.quote_event(
+            "通过",
+            Reply(message_str=card),
+            sender_id="90000",
+            sender_name="管理员",
+            admin=True,
+            umo=ADMIN_UMO,
+        )
+        texts = await self.run_quote(event)
+        self.assertIn("已通过 #1", texts[0])
+        self.assertTrue(event.stopped, "快捷审核后应停止事件传播")
+        echo = self.read_data()["echoes"]["1"]
+        self.assertEqual(echo["status"], "approved")
+        self.assertIn("90000", echo["reviewed_by"])
+        notify = [item for item in self.context.sent if item[0] == PRIVATE_UMO]
+        self.assertTrue(notify, "应通知投稿人")
+        self.assertIn("已通过审核", notify[-1][1])
+
+    async def test_quote_review_reject_with_reason_by_group_member(self):
+        plugin = self.new_plugin(admin_qq="", admin_group="55555")
+        main_plugin = plugin
+        await self.run_command(
+            main_plugin.cmd_submit,
+            self.event("回声投稿 群成员引用审核的内容", umo=GROUP_UMO),
+        )
+        self.assertEqual(
+            [item[0] for item in self.context.sent], [GROUP_UMO]
+        )
+        card = self.context.sent[0][1]
+        member = FakeEvent(
+            "拒绝：内容不太合适",
+            sender_id="10002",
+            sender_name="群友",
+            umo=GROUP_UMO,
+            messages=[Reply(message_str=card), Plain("拒绝：内容不太合适")],
+        )
+        texts = await self.run_command(main_plugin.on_quote_review, member)
+        self.assertIn("已拒绝 #1", texts[0])
+        self.assertIn("内容不太合适", texts[0])
+        self.assertTrue(member.stopped)
+        echo = self.read_data()["echoes"]["1"]
+        self.assertEqual(echo["status"], "rejected")
+        self.assertEqual(echo["reject_reason"], "内容不太合适")
+        self.assertIn("10002", echo["reviewed_by"])
+
+    async def test_quote_review_admin_qq_sender_allowed(self):
+        card = await self.submit_and_get_card()
+        event = self.quote_event(
+            "通过",
+            Reply(message_str=card),
+            sender_id="90000",
+            sender_name="审核员",
+            umo=ADMIN_UMO,
+        )
+        texts = await self.run_quote(event)
+        self.assertIn("已通过 #1", texts[0])
+
+    async def test_quote_review_unauthorized_rejected(self):
+        card = await self.submit_and_get_card()
+        event = self.quote_event(
+            "通过",
+            Reply(message_str=card),
+            sender_id="10002",
+            umo="aiocqhttp:FriendMessage:10002",
+        )
+        texts = await self.run_quote(event)
+        self.assertIn("没有审核权限", texts[0])
+        self.assertTrue(event.stopped)
+        self.assertEqual(self.read_data()["echoes"]["1"]["status"], "pending")
+
+    async def test_quote_review_ignores_non_card_reply(self):
+        await self.submit("普通引用不触发审核的内容")
+        event = self.quote_event(
+            "通过", Reply(message_str="随便一条普通消息")
+        )
+        texts = await self.run_quote(event)
+        self.assertEqual(texts, [])
+        self.assertFalse(event.stopped)
+        self.assertEqual(self.read_data()["echoes"]["1"]["status"], "pending")
+
+    async def test_quote_review_ignores_card_without_directive(self):
+        card = await self.submit_and_get_card()
+        event = self.quote_event(
+            "今天天气不错", Reply(message_str=card)
+        )
+        texts = await self.run_quote(event)
+        self.assertEqual(texts, [])
+        self.assertFalse(event.stopped)
+
+    async def test_quote_review_ignores_without_reply(self):
+        await self.submit("没有引用的普通消息")
+        event = self.quote_event("通过", Reply(message_str="占位"))
+        event._messages = [Plain("通过")]
+        texts = await self.run_quote(event)
+        self.assertEqual(texts, [])
+        self.assertFalse(event.stopped)
+
+    async def test_quote_review_ignores_forged_reply(self):
+        card = await self.submit_and_get_card()
+        event = self.quote_event(
+            "通过",
+            Reply(message_str=card, sender_id="10002"),
+            sender_id="10002",
+            umo="aiocqhttp:FriendMessage:10002",
+        )
+        texts = await self.run_quote(event)
+        self.assertEqual(texts, [])
+        self.assertFalse(event.stopped)
+        self.assertEqual(self.read_data()["echoes"]["1"]["status"], "pending")
+
+    async def test_quote_review_reads_reply_chain_fallback(self):
+        card = await self.submit_and_get_card()
+        event = self.quote_event(
+            "通过",
+            Reply(chain=[Plain(card)]),
+            sender_id="90000",
+            admin=True,
+            umo=ADMIN_UMO,
+        )
+        texts = await self.run_quote(event)
+        self.assertIn("已通过 #1", texts[0])
+
+    async def test_quote_review_strips_at_noise_from_message_str(self):
+        card = await self.submit_and_get_card()
+        event = FakeEvent(
+            "@机器人(88888) 拒绝：内容低俗",
+            sender_id="90000",
+            sender_name="管理员",
+            umo=ADMIN_UMO,
+            admin=True,
+            messages=[At("88888", "机器人"), Reply(message_str=card)],
+        )
+        texts = await self.run_quote(event)
+        self.assertIn("已拒绝 #1", texts[0])
+        self.assertIn("内容低俗", texts[0])
+        echo = self.read_data()["echoes"]["1"]
+        self.assertEqual(echo["reject_reason"], "内容低俗")
+
+    async def test_quote_review_accepts_slash_and_period(self):
+        card = await self.submit_and_get_card()
+        event = self.quote_event(
+            "/通过。",
+            Reply(message_str=card),
+            sender_id="90000",
+            admin=True,
+            umo=ADMIN_UMO,
+        )
+        texts = await self.run_quote(event)
+        self.assertIn("已通过 #1", texts[0])
+
+    async def test_quote_review_reject_without_reason(self):
+        card = await self.submit_and_get_card()
+        event = self.quote_event(
+            "拒绝",
+            Reply(message_str=card),
+            sender_id="90000",
+            admin=True,
+            umo=ADMIN_UMO,
+        )
+        texts = await self.run_quote(event)
+        self.assertIn("已拒绝 #1", texts[0])
+        self.assertIn("未填写理由", texts[0])
+
+    async def test_quote_review_multiline_reject_reason(self):
+        card = await self.submit_and_get_card()
+        event = self.quote_event(
+            "拒绝\n理由是：内容违规",
+            Reply(message_str=card),
+            sender_id="90000",
+            admin=True,
+            umo=ADMIN_UMO,
+        )
+        texts = await self.run_quote(event)
+        self.assertIn("已拒绝 #1", texts[0])
+        self.assertIn("理由是：内容违规", texts[0])
+
+    async def test_quote_review_unknown_echo_id(self):
+        event = self.quote_event(
+            "通过",
+            Reply(message_str="收到一条回声洞投稿，请审核\n编号：#99"),
+            sender_id="90000",
+            admin=True,
+            umo=ADMIN_UMO,
+        )
+        texts = await self.run_quote(event)
+        self.assertIn("没有找到编号为 #99", texts[0])
+        self.assertTrue(event.stopped)
+
+    async def test_quote_review_duplicate_approve_reports_conflict(self):
+        card = await self.submit_and_get_card()
+        first = self.quote_event(
+            "通过",
+            Reply(message_str=card),
+            sender_id="90000",
+            admin=True,
+            umo=ADMIN_UMO,
+        )
+        await self.run_quote(first)
+        second = self.quote_event(
+            "通过",
+            Reply(message_str=card),
+            sender_id="90000",
+            admin=True,
+            umo=ADMIN_UMO,
+        )
+        texts = await self.run_quote(second)
+        self.assertIn("已经是「已通过」状态", texts[0])
+
+    async def test_quote_review_second_card_id(self):
+        await self.submit("第一条约定的内容")
+        await self.submit("第二条约定的内容")
+        card = self.context.sent[-1][1]
+        event = self.quote_event(
+            "通过",
+            Reply(message_str=card),
+            sender_id="90000",
+            admin=True,
+            umo=ADMIN_UMO,
+        )
+        texts = await self.run_quote(event)
+        self.assertIn("已通过 #2", texts[0])
+        self.assertEqual(
+            self.read_data()["echoes"]["2"]["status"], "approved"
+        )
+
+    async def test_quote_review_handler_registration(self):
+        handler = main.EchoCavePlugin.on_quote_review
+        self.assertFalse(getattr(handler, "__admin_only__", False))
+        self.assertEqual(
+            getattr(handler, "__event_message_type__", None),
+            stub_astrbot.Filter.EventMessageType.ALL,
+        )
+
+    async def test_review_card_mentions_quote_hint(self):
+        card = await self.submit_and_get_card()
+        self.assertIn("引用本消息回复「通过」", card)
 
     # ------------------------------------------------------------------
     # 查询与删除

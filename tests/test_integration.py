@@ -85,6 +85,8 @@ class FakeContext:
         self.platform_manager = SimpleNamespace(get_insts=lambda: [FakePlatform()])
         self.registered = {}
         self.sent = []
+        self.stars = []
+        self.web_routes = []
 
     def get_config(self):
         return self.config
@@ -92,10 +94,28 @@ class FakeContext:
     def get_registered_star(self, name):
         return self.registered.get(name)
 
+    def get_all_stars(self):
+        return list(self.stars)
+
+    def register_web_api(self, route, handler, methods, desc):
+        self.web_routes.append((route, handler, methods, desc))
+
     async def send_message(self, umo, message_chain):
         text = "".join(part.get("text", "") for part in message_chain.chain)
         self.sent.append((umo, text))
         return True
+
+
+class FakePanelRequest:
+    """积分面板 Web API 用的假请求上下文。"""
+
+    def __init__(self, username="admin", body=None, query=None):
+        self.username = username
+        self.body = body if body is not None else {}
+        self.query = query if query is not None else {}
+
+    async def json(self, default=None):
+        return self.body if self.body is not None else default
 
 
 async def collect(handler, event):
@@ -186,6 +206,105 @@ class TwoPluginIntegrationTest(unittest.IsolatedAsyncioTestCase):
         echo = self.echo_main.EchoCavePlugin(self.context, echo_config)
         await echo.initialize()
         return points, echo
+
+    # ------------------------------------------------------------------
+    # 积分面板直接管理回声洞与用户积分
+    # ------------------------------------------------------------------
+    async def test_panel_manages_echo_and_points(self):
+        points, echo = await self.build_plugins(cost=30)
+        self.request = FakePanelRequest()
+        panel = points.panel
+        panel._request_getter = lambda: self.request
+        try:
+            # 让面板能发现回声洞插件（作者命中 managed_authors）
+            self.context.stars = [
+                SimpleNamespace(
+                    name=self.echo_main.PLUGIN_NAME,
+                    author="zcz712",
+                    display_name="回声洞",
+                    version="2.2.0",
+                    activated=True,
+                    star_cls=echo,
+                )
+            ]
+
+            status = await panel.handle_echo_status()
+            self.assertEqual(status.status_code, 200)
+            self.assertTrue(status.data["available"])
+            self.assertEqual(status.data["counts"]["pending"], 0)
+
+            # 用户投稿（积分模式：签到给的积分不够，先给投稿人加积分）
+            self.request.body = {"user_id": "10001", "action": "add", "amount": 50}
+            adjusted = await panel.handle_user_adjust()
+            self.assertEqual(adjusted.status_code, 200)
+            self.assertEqual(adjusted.data["change"]["after"], 50)
+
+            submit_texts = await collect(
+                echo.cmd_submit, FakeEvent("回声投稿 面板联动的投稿")
+            )
+            self.assertIn("投稿成功", submit_texts[0])
+
+            # 面板看到待审核并审核通过
+            self.request.query = {"status": "pending"}
+            listed = await panel.handle_echo_list()
+            self.assertEqual(listed.status_code, 200)
+            self.assertEqual(listed.data["total"], 1)
+            echo_id = listed.data["items"][0]["id"]
+            self.assertEqual(listed.data["items"][0]["payment"]["mode"], "points")
+
+            self.request.body = {"approve": True}
+            reviewed = await panel.handle_echo_review(str(echo_id))
+            self.assertEqual(reviewed.status_code, 200)
+            self.assertEqual(reviewed.data["echo"]["status"], "approved")
+
+            # /回声 能抽到（且不展示编号）
+            texts = await collect(echo.cmd_random, FakeEvent("回声"))
+            self.assertIn("面板联动的投稿", texts[0])
+            self.assertNotIn("#", texts[0])
+
+            # 面板直接添加（无需审核，公开方式）
+            self.request.body = {
+                "content": "面板直接添加的回声",
+                "mode": "public",
+                "nickname": "夜莺",
+            }
+            created = await panel.handle_echo_create()
+            self.assertEqual(created.status_code, 200)
+            self.assertEqual(len(created.data["created"]), 1)
+            direct = created.data["created"][0]
+            self.assertEqual(direct["status"], "approved")
+            self.assertEqual(direct["payment"]["mode"], "free")
+
+            # 面板编辑正文
+            self.request.body = {"content": "面板修改后的正文"}
+            updated = await panel.handle_echo_update(str(echo_id))
+            self.assertEqual(updated.status_code, 200)
+            self.assertEqual(updated.data["echo"]["content"], "面板修改后的正文")
+
+            # 面板下架（拒绝已通过记录）
+            self.request.body = {
+                "approve": False,
+                "reason": "下架复查",
+                "notify": False,
+            }
+            takedown = await panel.handle_echo_review(str(echo_id))
+            self.assertEqual(takedown.status_code, 200)
+            self.assertEqual(takedown.data["echo"]["status"], "rejected")
+            self.assertEqual(takedown.data["echo"]["reject_reason"], "下架复查")
+
+            # 面板移除
+            removed = await panel.handle_echo_delete(str(echo_id))
+            self.assertEqual(removed.status_code, 200)
+            data = json.loads(
+                (self.echo_dir / "echoes.json").read_text(encoding="utf-8")
+            )
+            self.assertNotIn(str(echo_id), data["echoes"])
+
+            # 面板概览不再包含 total_points
+            overview = await panel.handle_overview()
+            self.assertNotIn("total_points", overview.data)
+        finally:
+            await points.terminate()
 
     # ------------------------------------------------------------------
     # 签到 -> 投稿 -> 审核 -> 随机

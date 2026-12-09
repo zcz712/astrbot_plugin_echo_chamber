@@ -85,6 +85,25 @@ def default_payment() -> dict[str, Any]:
     return {"mode": PAYMENT_FREE, "status": "none"}
 
 
+def sanitize_content(text: str) -> str:
+    """清理投稿内容中的控制字符，避免破坏消息结构。"""
+    kept = []
+    for char in text:
+        if char in ("\n", "\t"):
+            kept.append(char)
+        elif char == "\u200b" or char == "\ufeff" or ord(char) < 32 or ord(char) == 127:
+            continue
+        else:
+            kept.append(char)
+    return "".join(kept).strip()
+
+
+def sanitize_nickname(text: str) -> str:
+    """清洗昵称/理由类单行文本：去控制字符、压平空白。"""
+    cleaned = sanitize_content(str(text or "")).replace("\n", " ")
+    return " ".join(cleaned.split())
+
+
 def normalize_payment(raw: Any) -> dict[str, Any]:
     """把任意 ``payment`` 值规范化为合法字典。"""
     if not isinstance(raw, Mapping):
@@ -219,30 +238,44 @@ class EchoCaveStore:
         payment: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """新建一条回声并返回完整记录。"""
+        created = await self.create_echoes([(fields, payment)])
+        return created[0]
+
+    async def create_echoes(
+        self,
+        records: list[tuple[dict[str, Any], dict[str, Any] | None]],
+    ) -> list[dict[str, Any]]:
+        """在单个事务里批量新建回声，返回完整记录列表。
+
+        任一条写入异常时整个事务放弃，保证批次原子性。
+        """
+        created: list[dict[str, Any]] = []
         async with self.transaction() as data:
-            echo_id = int(data["next_id"])
-            data["next_id"] = echo_id + 1
-            echo = {
-                "id": echo_id,
-                "content": "",
-                "mode": MODE_ANONYMOUS,
-                "nickname": "",
-                "author_key": "",
-                "author_id": "",
-                "author_name": "",
-                "platform": "",
-                "source_umo": "",
-                "status": STATUS_PENDING,
-                "created_at": "",
-                "reviewed_at": "",
-                "reviewed_by": "",
-                "reject_reason": "",
-            }
-            echo.update(fields)
-            echo["id"] = echo_id
-            echo["payment"] = normalize_payment(payment)
-            data["echoes"][str(echo_id)] = echo
-            return dict(echo)
+            for fields, payment in records:
+                echo_id = int(data["next_id"])
+                data["next_id"] = echo_id + 1
+                echo = {
+                    "id": echo_id,
+                    "content": "",
+                    "mode": MODE_ANONYMOUS,
+                    "nickname": "",
+                    "author_key": "",
+                    "author_id": "",
+                    "author_name": "",
+                    "platform": "",
+                    "source_umo": "",
+                    "status": STATUS_PENDING,
+                    "created_at": "",
+                    "reviewed_at": "",
+                    "reviewed_by": "",
+                    "reject_reason": "",
+                }
+                echo.update(fields)
+                echo["id"] = echo_id
+                echo["payment"] = normalize_payment(payment)
+                data["echoes"][str(echo_id)] = echo
+                created.append(dict(echo))
+        return created
 
     async def update_echo(self, echo_id: int | str, **fields: Any) -> dict | None:
         """更新回声的普通字段；记录不存在时返回 ``None``。"""

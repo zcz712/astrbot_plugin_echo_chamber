@@ -14,6 +14,22 @@
 > 数据目录同时改为 `data/plugin_data/astrbot_plugin_echo_chamber`，
 > 首次启动自动从旧目录 `astrbot_plugin_echo_cave` 迁移，旧配置也会自动迁移。
 > 下文涉及 `astrbot_plugin_echo_cave` 的插件身份描述属于 v2.0.x 历史设计。
+>
+> **2026-12-09 功能增补（v1.1.0 积分 + v2.2.0 回声洞）**：在保持本方案
+> 「积分插件不依赖回声洞」的单向依赖与预留/结算语义不变的前提下新增：
+> 1. 回声洞审核通知改为「审核群优先」；审批卡片支持引用回复「通过 / 拒绝 理由」
+>    快捷审核（权限：AstrBot 管理员、审核群成员、审核 QQ）。
+> 2. `/回声` 抽取不再展示编号（管理类指令仍使用编号）。
+> 3. 回声洞新增后台管理接口 `echo_admin_api`（`ADMIN_API_VERSION = 1`），
+>    积分面板在**已链接**回声洞时代理调用（浏览/审批/编辑/移除/直接添加）；
+>    依赖方向变为「积分面板 → 回声洞（运行时可选）」，与本方案第 3 节的
+>    单向依赖并存，积分插件始终不导入回声洞代码。
+> 4. 积分面板新增「用户积分」标签页（`PointsAPI.list_users` + 调整接口），
+>    概览不再展示全站总积分。
+>
+> 上述增补的实现见 `astrbot_plugin_echo_chamber/echo_admin.py`、
+> `astrbot_plugin_points/panel.py` 与 `views/points-panel/`；测试见
+> `tests/test_admin_api.py`（回声洞）与 `tests/test_panel_api.py`（积分）。
 
 ## 0. 已确认的决策
 

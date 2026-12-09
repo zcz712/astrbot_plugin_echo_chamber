@@ -59,6 +59,11 @@ class Filter:
         ADMIN = "admin"
         MEMBER = "member"
 
+    class EventMessageType:
+        ALL = "all"
+        GROUP_MESSAGE = "group_message"
+        PRIVATE_MESSAGE = "private_message"
+
     @staticmethod
     def command(name=None, alias=None, **kwargs):
         def decorator(func):
@@ -74,6 +79,15 @@ class Filter:
     def permission_type(permission_type, **kwargs):
         def decorator(func):
             func.__admin_only__ = permission_type == Filter.PermissionType.ADMIN
+            return func
+
+        return decorator
+
+    @staticmethod
+    def event_message_type(message_type, **kwargs):
+        def decorator(func):
+            func.__event_message_type__ = message_type
+            func.__event_message_kwargs__ = kwargs
             return func
 
         return decorator
