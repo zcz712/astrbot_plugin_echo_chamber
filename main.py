@@ -24,6 +24,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import inspect
 import json
@@ -191,6 +192,11 @@ class EchoCavePlugin(Star):
         self._data_dir = _resolve_data_dir()
         self._store = EchoCaveStore(self._data_dir / DATA_FILE_NAME)
         self._points = PointsClient(context)
+        # 后台对账循环（结算失败 / 启动对账未解决时拉起）
+        self._reconcile_task: asyncio.Task[None] | None = None
+        # 退避间隔（秒）；测试可注入更短的间隔
+        self._reconcile_delays: tuple[float, ...] = (2, 5, 10, 30)
+        self._reconcile_max_rounds = 20
         # 后台管理接口（供积分中心面板调用；面板未安装时无副作用）
         self.echo_admin_api = EchoAdminAPI(self)
 
@@ -215,12 +221,19 @@ class EchoCavePlugin(Star):
             logger.warning(
                 "回声洞：尚未配置「审核 QQ」或「审核群」，投稿将无法发送给管理员审核。",
             )
-        await migrate_existing_echoes(self._store, self._data_dir)
-        migrated = await migrate_legacy_echoes(self._store, self._data_dir)
-        if migrated:
-            logger.info("回声洞：迁移了 %s 条旧回声。", migrated)
-        archive_legacy_file(self._data_dir)
-        await self._reconcile_payments()
+        try:
+            await migrate_existing_echoes(self._store, self._data_dir)
+            migrated = await migrate_legacy_echoes(self._store, self._data_dir)
+            if migrated:
+                logger.info("回声洞：迁移了 %s 条旧回声。", migrated)
+            archive_legacy_file(self._data_dir)
+            await self._reconcile_payments()
+        except OSError:
+            # 数据文件暂时读不到时跳过启动阶段工作，不让插件加载失败；
+            # 后续指令会按「暂时无法读取」提示，读取恢复后一切正常。
+            logger.exception("回声洞：启动阶段读写数据文件失败，跳过迁移/对账。")
+        if await self._unresolved_payments():
+            self._start_reconcile_loop()
         logger.info("回声洞插件已加载，数据目录：%s", self._data_dir)
 
     def _config_uses_defaults(self) -> bool:
@@ -282,7 +295,58 @@ class EchoCavePlugin(Star):
         return True
 
     async def terminate(self) -> None:
+        if self._reconcile_task is not None:
+            self._reconcile_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._reconcile_task
+            self._reconcile_task = None
         logger.info("回声洞插件已卸载。")
+
+    # ------------------------------------------------------------------
+    # 后台对账
+    # ------------------------------------------------------------------
+    async def _unresolved_payments(self) -> int:
+        """统计仍待处理的积分回款（held / commit_failed）数量。"""
+        data = await self._store.read()
+        return sum(
+            1
+            for echo in data["echoes"].values()
+            if isinstance(echo, dict)
+            and echo.get("status") == STATUS_PENDING
+            and isinstance(echo.get("payment"), dict)
+            and echo["payment"].get("mode") == "points"
+            and echo["payment"].get("status") in ("held", "commit_failed")
+        )
+
+    def _start_reconcile_loop(self) -> None:
+        """拉起后台对账循环；已在跑时忽略。"""
+        if self._reconcile_task is not None and not self._reconcile_task.done():
+            return
+        self._reconcile_task = asyncio.create_task(self._reconcile_loop())
+
+    async def _reconcile_loop(self) -> None:
+        """按退避间隔反复补结算，直到没有未完成的回款。
+
+        预留过期或被释放后，``_reconcile_payments`` 会把对应投稿标记为
+        拒绝，未完成数量归零后循环自然退出。
+        """
+        try:
+            for round_index in range(self._reconcile_max_rounds):
+                delay = self._reconcile_delays[
+                    min(round_index, len(self._reconcile_delays) - 1)
+                ]
+                await asyncio.sleep(delay)
+                try:
+                    await self._reconcile_payments()
+                except Exception:
+                    logger.exception("回声洞：后台对账失败，稍后重试。")
+                    continue
+                if await self._unresolved_payments() == 0:
+                    return
+        except asyncio.CancelledError:
+            raise
+        finally:
+            self._reconcile_task = None
 
     async def _reconcile_payments(self) -> int:
         """启动对账：补结算 / 标记失败的积分预留。"""
@@ -554,6 +618,18 @@ class EchoCavePlugin(Star):
             return False
         return True
 
+    async def _read_store(self) -> dict[str, Any] | None:
+        """读取数据快照；读失败（文件被占用等）时记日志并返回 ``None``。
+
+        调用方拿到 ``None`` 时应向用户提示「暂时无法读取」，不要把空数据
+        当作真实状态继续处理。
+        """
+        try:
+            return await self._store.read()
+        except OSError:
+            logger.exception("回声洞：读取数据文件失败。")
+            return None
+
     async def _send_to_admins(
         self, text: str, event: AstrMessageEvent | None = None
     ) -> tuple[int, int]:
@@ -627,7 +703,10 @@ class EchoCavePlugin(Star):
         key = self._user_key(event)
         cost = self._submit_cost()
         if mode == MODE_PUBLIC and not nickname:
-            nickname = self._sanitize_nickname(self._default_nickname(event))
+            # 回退到群昵称时截断到上限，避免超长群名片直接入库
+            nickname = self._sanitize_nickname(self._default_nickname(event))[
+                : self._max_nickname_length()
+            ]
 
         fields = {
             "content": content,
@@ -742,8 +821,9 @@ class EchoCavePlugin(Star):
         try:
             await self._points.commit(request_id)
         except PointsClientError:
-            logger.exception("回声洞：结算预留 %s 失败，等待启动对账。", request_id)
+            logger.exception("回声洞：结算预留 %s 失败，已转入后台重试。", request_id)
             await self._store.update_payment(echo["id"], status="commit_failed")
+            self._start_reconcile_loop()
             warning = "⚠️ 积分结算暂未完成，系统会自动重试（不会重复扣分）。"
         else:
             await self._store.update_payment(
@@ -847,7 +927,10 @@ class EchoCavePlugin(Star):
     @filter.command("回声", alias={"随机回声", "来一条回声"})
     async def cmd_random(self, event: AstrMessageEvent):
         """随机抽取一条已通过审核的回声。"""
-        data = await self._store.read()
+        data = await self._read_store()
+        if data is None:
+            yield event.plain_result("回声洞数据暂时无法读取，请稍后再试。")
+            return
         approved = [
             item
             for item in data["echoes"].values()
@@ -881,7 +964,10 @@ class EchoCavePlugin(Star):
         page = (self._parse_page(tokens[0]) if tokens else None) or 1
 
         key = self._user_key(event)
-        data = await self._store.read()
+        data = await self._read_store()
+        if data is None:
+            yield event.plain_result("回声洞数据暂时无法读取，请稍后再试。")
+            return
         items = [
             item
             for item in data["echoes"].values()
@@ -936,15 +1022,20 @@ class EchoCavePlugin(Star):
         denied = False
         missing = False
 
-        async with self._store.transaction() as data:
-            echo = data["echoes"].get(str(echo_id))
-            if not isinstance(echo, dict):
-                missing = True
-            elif echo.get("author_key") != key and not is_admin:
-                denied = True
-            else:
-                data["echoes"].pop(str(echo_id), None)
-                removed = echo
+        try:
+            async with self._store.transaction() as data:
+                echo = data["echoes"].get(str(echo_id))
+                if not isinstance(echo, dict):
+                    missing = True
+                elif echo.get("author_key") != key and not is_admin:
+                    denied = True
+                else:
+                    data["echoes"].pop(str(echo_id), None)
+                    removed = echo
+        except OSError:
+            logger.exception("回声洞：删除回声时读写数据文件失败。")
+            yield event.plain_result("回声洞数据暂时无法读写，请稍后再试。")
+            return
 
         if missing:
             yield event.plain_result(f"没有找到编号为 #{echo_id} 的回声洞投稿。")
@@ -1047,24 +1138,28 @@ class EchoCavePlugin(Star):
         updated: dict[str, Any] | None = None
         error = ""
 
-        async with self._store.transaction() as data:
-            echo = data["echoes"].get(str(echo_id))
-            if not isinstance(echo, dict):
-                error = f"没有找到编号为 #{echo_id} 的回声洞投稿。"
-            elif approve and echo.get("status") == STATUS_APPROVED:
-                error = f"#{echo_id} 已经是「已通过」状态，无需重复审核。"
-            elif approve:
-                echo["status"] = STATUS_APPROVED
-                echo["reviewed_at"] = self._timestamp()
-                echo["reviewed_by"] = reviewer
-                echo["reject_reason"] = ""
-                updated = dict(echo)
-            else:
-                echo["status"] = STATUS_REJECTED
-                echo["reviewed_at"] = self._timestamp()
-                echo["reviewed_by"] = reviewer
-                echo["reject_reason"] = reason
-                updated = dict(echo)
+        try:
+            async with self._store.transaction() as data:
+                echo = data["echoes"].get(str(echo_id))
+                if not isinstance(echo, dict):
+                    error = f"没有找到编号为 #{echo_id} 的回声洞投稿。"
+                elif approve and echo.get("status") == STATUS_APPROVED:
+                    error = f"#{echo_id} 已经是「已通过」状态，无需重复审核。"
+                elif approve:
+                    echo["status"] = STATUS_APPROVED
+                    echo["reviewed_at"] = self._timestamp()
+                    echo["reviewed_by"] = reviewer
+                    echo["reject_reason"] = ""
+                    updated = dict(echo)
+                else:
+                    echo["status"] = STATUS_REJECTED
+                    echo["reviewed_at"] = self._timestamp()
+                    echo["reviewed_by"] = reviewer
+                    echo["reject_reason"] = reason
+                    updated = dict(echo)
+        except OSError:
+            logger.exception("回声洞：审核时读写数据文件失败。")
+            return None, "回声洞数据暂时无法读写，请稍后再试。"
 
         if error:
             return None, error
@@ -1326,7 +1421,10 @@ class EchoCavePlugin(Star):
             if page_number:
                 page = page_number
 
-        data = await self._store.read()
+        data = await self._read_store()
+        if data is None:
+            yield event.plain_result("回声洞数据暂时无法读取，请稍后再试。")
+            return
         items = [item for item in data["echoes"].values() if isinstance(item, dict)]
         if status_filter:
             items = [item for item in items if item.get("status") == status_filter]

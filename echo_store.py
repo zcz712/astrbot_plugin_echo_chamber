@@ -184,13 +184,19 @@ class EchoCaveStore:
         logger.error("回声洞：数据文件已损坏，已备份为 %s，将使用空数据启动。", target)
 
     def _load_sync(self) -> dict[str, Any]:
-        if not self._path.exists():
-            return self._empty()
+        """读取数据文件；文件不存在返回空数据，读取失败时上抛。
+
+        把「读不到」当空数据会被后续事务原样写回，覆盖真实文件；因此只有
+        「文件不存在」视为空数据，其余 ``OSError``（文件被占用、权限不足等）
+        一律抛出让事务中止。
+        """
         try:
             text = self._path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return self._empty()
         except OSError:
             logger.exception("回声洞：读取数据文件失败：%s", self._path)
-            return self._empty()
+            raise
         if not text.strip():
             return self._empty()
         try:

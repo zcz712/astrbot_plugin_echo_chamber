@@ -54,7 +54,8 @@
 
 - 积分模式下先调用 `reserve_points` 冻结 `submit_cost` 积分，余额不足直接拒绝，
   不写回声；写回声失败会 `release_reservation` 退回冻结积分；
-- 结算失败时回声照常保存，`payment.status=commit_failed`，下次启动自动对账重试；
+- 结算失败时回声照常保存，`payment.status=commit_failed`，插件会在后台按退避间隔
+  自动重试（重启时也会对账）；
 - 历史投稿与免费投稿不追溯扣分；
 - 审核不通过不会退还积分（与原行为一致）。
 

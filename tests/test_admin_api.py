@@ -308,6 +308,26 @@ class EchoAdminAPITestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(updated["nickname"], "小可爱")
         self.assertEqual(updated["content"], "只改正文的公开回声")
 
+    async def test_update_allows_legacy_overlong_nickname(self):
+        """历史超长昵称不应阻塞正文/方式编辑；显式改昵称仍校验长度。"""
+        await self.plugin.store.create_echo(
+            {
+                "content": "带历史超长昵称的回声",
+                "mode": MODE_PUBLIC,
+                "nickname": "一个超出了上限很多的历史昵称",
+                "author_key": "aiocqhttp:10001",
+                "author_id": "10001",
+                "author_name": "小明",
+                "status": STATUS_APPROVED,
+                "created_at": "2026-12-09T10:00:00+08:00",
+            }
+        )
+        updated = await self.api.update_echo(1, content="只改正文也能保存")
+        self.assertEqual(updated["content"], "只改正文也能保存")
+        self.assertEqual(updated["nickname"], "一个超出了上限很多的历史昵称")
+        with self.assertRaises(EchoAdminError):
+            await self.api.update_echo(1, nickname="新的超长昵称啊")
+
     async def test_update_invalid_mode_and_unknown_id(self):
         await self.seed(count=1)
         with self.assertRaises(EchoAdminError):

@@ -231,9 +231,13 @@ class EchoCaveTestCase(unittest.IsolatedAsyncioTestCase):
         self._old_resolver = main._resolve_data_dir
         main._resolve_data_dir = lambda: self._data_dir
         self.context = FakeContext()
+        self._plugins: list = []
         self.plugin = self.new_plugin()
 
-    def tearDown(self) -> None:
+    async def asyncTearDown(self) -> None:
+        # 统一终止本用例创建的插件实例，取消可能存在的后台对账任务
+        for plugin in self._plugins:
+            await plugin.terminate()
         main._resolve_data_dir = self._old_resolver
         shutil.rmtree(self._tmpdir, ignore_errors=True)
         with contextlib.suppress(OSError):
@@ -245,7 +249,9 @@ class EchoCaveTestCase(unittest.IsolatedAsyncioTestCase):
     def new_plugin(self, **overrides):
         config = dict(DEFAULT_CONFIG)
         config.update(overrides)
-        return main.EchoCavePlugin(self.context, config)
+        plugin = main.EchoCavePlugin(self.context, config)
+        self._plugins.append(plugin)
+        return plugin
 
     def register_points(self, *, linked: bool = True, points: int = 100):
         fake = FakePointsAPI()
@@ -492,6 +498,43 @@ class EchoCaveTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.data_file.exists())
 
     # ------------------------------------------------------------------
+    # 读失败保护
+    # ------------------------------------------------------------------
+    async def test_read_failure_does_not_overwrite_data(self):
+        """读取失败不能当成空数据写回，覆盖真实文件。"""
+        await self.submit("读失败保护用的投稿")
+        original = self.data_file.read_text(encoding="utf-8")
+
+        real_read_text = Path.read_text
+
+        def locked_read_text(path, *args, **kwargs):
+            if path == self.data_file:
+                raise PermissionError(13, "模拟文件被占用")
+            return real_read_text(path, *args, **kwargs)
+
+        with (
+            mock.patch.object(Path, "read_text", locked_read_text),
+            self.assertRaises(OSError),
+        ):
+            async with self.plugin.store.transaction():
+                pass
+        self.assertEqual(self.data_file.read_text(encoding="utf-8"), original)
+
+    async def test_random_reports_read_failure(self):
+        """数据文件被占用时抽取给出友好提示。"""
+        await self.submit("读失败提示用的投稿")
+        real_read_text = Path.read_text
+
+        def locked_read_text(path, *args, **kwargs):
+            if path == self.data_file:
+                raise PermissionError(13, "模拟文件被占用")
+            return real_read_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", locked_read_text):
+            texts = await self.run_command(self.plugin.cmd_random, self.event("回声"))
+        self.assertIn("暂时无法读取", texts[0])
+
+    # ------------------------------------------------------------------
     # 启动对账
     # ------------------------------------------------------------------
     async def _seed_paid_echo(self, fake, rid: str, status: str):
@@ -546,6 +589,66 @@ class EchoCaveTestCase(unittest.IsolatedAsyncioTestCase):
         await plugin.initialize()
         echo = self.read_data()["echoes"]["1"]
         self.assertEqual(echo["payment"]["status"], "held")
+
+    # ------------------------------------------------------------------
+    # 后台对账循环
+    # ------------------------------------------------------------------
+    async def test_commit_failure_starts_background_retry(self):
+        fake = self.register_points(points=100)
+        fake.fail_commit = True
+        plugin = self.new_plugin(require_points=True, submit_cost=10)
+        plugin._reconcile_delays = (0.01,)
+        plugin._reconcile_max_rounds = 100
+        texts = await self.run_command(
+            plugin.cmd_submit, self.event("回声投稿 后台重试的投稿")
+        )
+        self.assertIn("积分结算暂未完成", texts[0])
+        self.assertIsNotNone(plugin._reconcile_task)
+        # 积分服务恢复后，后台循环把预留补结算
+        fake.fail_commit = False
+        await plugin._reconcile_task
+        echo = self.read_data()["echoes"]["1"]
+        self.assertEqual(echo["payment"]["status"], "settled")
+
+    async def test_reconcile_loop_retries_until_resolved(self):
+        fake = self.register_points(points=100)
+        fake.fail_commit = True
+        plugin = await self._seed_paid_echo(fake, "echo-abc", "held")
+        plugin._reconcile_delays = (0.01,)
+        plugin._reconcile_max_rounds = 100
+        await plugin.initialize()
+        # 启动对账没能结算（commit 失败），后台循环被拉起
+        self.assertIsNotNone(plugin._reconcile_task)
+        fake.fail_commit = False
+        await plugin._reconcile_task
+        echo = self.read_data()["echoes"]["1"]
+        self.assertEqual(echo["payment"]["status"], "settled")
+        self.assertEqual(await fake.get_points("aiocqhttp:10001"), 90)
+
+    async def test_reconcile_loop_gives_up_after_max_rounds(self):
+        fake = self.register_points(points=100)
+        fake.fail_commit = True
+        plugin = await self._seed_paid_echo(fake, "echo-abc", "held")
+        plugin._reconcile_delays = (0.01,)
+        plugin._reconcile_max_rounds = 2
+        await plugin.initialize()
+        await plugin._reconcile_task
+        # 轮次用尽后循环退出，未解决的回款保持原状（seed 的记录是 held）
+        echo = self.read_data()["echoes"]["1"]
+        self.assertEqual(echo["payment"]["status"], "held")
+        self.assertIsNone(plugin._reconcile_task)
+
+    async def test_terminate_cancels_reconcile_loop(self):
+        fake = self.register_points(points=100)
+        fake.fail_commit = True
+        plugin = await self._seed_paid_echo(fake, "echo-abc", "held")
+        plugin._reconcile_delays = (60,)
+        await plugin.initialize()
+        task = plugin._reconcile_task
+        self.assertIsNotNone(task)
+        await plugin.terminate()
+        self.assertTrue(task.cancelled())
+        self.assertIsNone(plugin._reconcile_task)
 
     # ------------------------------------------------------------------
     # 收费开关
@@ -624,6 +727,16 @@ class EchoCaveTestCase(unittest.IsolatedAsyncioTestCase):
         texts = await self.submit_public("够长的内容 | " + "昵" * 13)
         self.assertIn("昵称太长啦", texts[0])
         self.assertEqual(self.context.sent, [])
+
+    async def test_public_submit_truncates_long_sender_nickname(self):
+        """回退到超长群名片时截断到上限，而不是直接入库。"""
+        texts = await self.run_command(
+            self.plugin.cmd_submit_public,
+            self.event("公开投稿 群名片超长的投稿", sender_name="超" * 20),
+        )
+        self.assertIn("投稿成功", texts[0])
+        echo = self.read_data()["echoes"]["1"]
+        self.assertEqual(echo["nickname"], "超" * 12)
 
     async def test_public_echo_drawn_with_nickname(self):
         await self.submit_public("公开的回声内容 | 小可爱")

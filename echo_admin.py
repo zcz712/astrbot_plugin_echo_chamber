@@ -250,17 +250,22 @@ class EchoAdminAPI:
         fields["mode"] = new_mode
 
         if new_mode == MODE_PUBLIC:
-            raw_nickname = (
-                nickname if nickname is not None else current.get("nickname", "")
-            )
-            cleaned_nickname = sanitize_nickname(raw_nickname)
-            if not cleaned_nickname:
-                raise EchoAdminError("公开回声需要昵称")
-            if len(cleaned_nickname) > plugin._max_nickname_length():
-                raise EchoAdminError(
-                    f"昵称太长：最多 {plugin._max_nickname_length()} 字"
-                )
-            fields["nickname"] = cleaned_nickname
+            if nickname is not None:
+                cleaned_nickname = sanitize_nickname(nickname)
+                if not cleaned_nickname:
+                    raise EchoAdminError("公开回声需要昵称")
+                if len(cleaned_nickname) > plugin._max_nickname_length():
+                    raise EchoAdminError(
+                        f"昵称太长：最多 {plugin._max_nickname_length()} 字"
+                    )
+                fields["nickname"] = cleaned_nickname
+            else:
+                # 未提供昵称时保留现有值：历史超长昵称不应阻塞正文编辑，
+                # 但匿名→公开切换时仍然要求已有昵称
+                existing = str(current.get("nickname", "") or "")
+                if not existing:
+                    raise EchoAdminError("公开回声需要昵称")
+                fields["nickname"] = existing
         else:
             fields["nickname"] = ""
 
