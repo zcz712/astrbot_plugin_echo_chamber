@@ -115,6 +115,13 @@ def error_response(message, status_code=400):
     return _SimpleResponse({"error": message}, status_code)
 
 
+def file_response(path, filename=None, content_type=None):
+    """文件响应桩：记录路径与类型（积分面板的藏品图片用）。"""
+    return _SimpleResponse(
+        {"file": str(path), "filename": filename, "content_type": content_type}
+    )
+
+
 def install() -> None:
     """把桩模块注入 sys.modules。"""
     astrbot = types.ModuleType("astrbot")
@@ -139,6 +146,7 @@ def install() -> None:
     web = types.ModuleType("astrbot.api.web")
     web.json_response = json_response
     web.error_response = error_response
+    web.file_response = file_response
     web.request = SimpleNamespace(username=None)
 
     core = types.ModuleType("astrbot.core")
