@@ -28,6 +28,35 @@ class MessageChain:
         return self
 
 
+class _StubImage:
+    """``astrbot.api.message_components.Image`` 桩。
+
+    本套件的集成测试会加载积分插件的 ``main.py``（积分 v1.3.0 起在
+    签到回复里用 ``Image.fromBytes`` 发图），因此桩里要提供该组件。
+    """
+
+    def __init__(self, file: str = "", **kwargs) -> None:
+        self.file = file
+        self.path = ""
+        self.url = ""
+        self.data: bytes = kwargs.get("data") or b""
+
+    @staticmethod
+    def fromFileSystem(path) -> _StubImage:
+        resolved = Path(path).resolve(strict=False)
+        image = _StubImage(resolved.as_uri())
+        image.path = str(resolved)
+        return image
+
+    @staticmethod
+    def fromBytes(data: bytes) -> _StubImage:
+        import base64
+
+        image = _StubImage(f"base64://{base64.b64encode(data).decode()}")
+        image.data = data
+        return image
+
+
 class Context:
     """插件上下文桩。"""
 
@@ -138,6 +167,10 @@ def install() -> None:
     event.MessageChain = MessageChain
     event.__path__ = []
 
+    # 积分插件（本套件集成测试会加载）的 main.py 需要 Image 组件
+    message_components = types.ModuleType("astrbot.api.message_components")
+    message_components.Image = _StubImage
+
     star = types.ModuleType("astrbot.api.star")
     star.Context = Context
     star.Star = Star
@@ -160,6 +193,7 @@ def install() -> None:
         "astrbot": astrbot,
         "astrbot.api": api,
         "astrbot.api.event": event,
+        "astrbot.api.message_components": message_components,
         "astrbot.api.star": star,
         "astrbot.api.web": web,
         "astrbot.core": core,
@@ -171,6 +205,7 @@ def install() -> None:
     astrbot.api = api
     astrbot.core = core
     api.event = event
+    api.message_components = message_components
     api.star = star
     api.web = web
     core.utils = core_utils

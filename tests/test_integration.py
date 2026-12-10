@@ -68,6 +68,10 @@ class FakeEvent:
     def plain_result(self, text):
         return FakeResult(text)
 
+    def chain_result(self, chain):
+        # 积分 v1.3.0 起签到成功回图片；本测试关注文字流程，见 points_config
+        return FakeResult("", chain=list(chain))
+
 
 class FakePlatformMeta:
     id = "aiocqhttp"
@@ -179,6 +183,8 @@ class TwoPluginIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 "max_points": 1_000_000,
                 "reservation_ttl_seconds": 600,
                 "managed_authors": ["zcz712"],
+                # 本测试断言签到的文字回复；图片卡片在积分插件自己的套件里覆盖
+                "checkin_card": {"enabled": False},
             }
         )
         points = self.points_main.PointsPlugin(self.context, points_config)
